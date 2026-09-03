@@ -24,7 +24,7 @@ def _section(title, items):
 
 
 def render(facts: dict, scanners: dict, scan_results: list, probe_manifest: list,
-           unified: dict | None = None) -> str:
+           unified: dict | None = None, ledger: dict | None = None) -> str:
     stack = facts.get("stack", {})
     auth = facts.get("auth", {})
     routes = facts.get("routes", {})
@@ -32,6 +32,31 @@ def render(facts: dict, scanners: dict, scan_results: list, probe_manifest: list
     tenant = facts.get("tenant", {})
     surface = facts.get("surface", {})
     sink_summary = ", ".join(f"{k} ({n})" for k, n in surface.get("sink_counts", {}).items()) or "_none_"
+
+    # §3a/§4b/§5b — the planning trio, all off the same inventory (built once).
+    from . import dast_predict as _dast
+    from . import inventory as _inventory
+    from . import testplan as _testplan
+    _inv = _inventory.build(facts)
+    _pred = _dast.predict(facts, ledger)
+    inventory_md = _inventory.render_md(_inv)                      # §3a — ranked "test in this order"
+    dast_md = _dast.render_md(_pred)                              # §4b — predicted scanner alerts + blind spots
+    testplan_md = _testplan.render_md(_testplan.build(facts, _inv, _pred))  # §5b — phased runbook
+    # §3e — OpenAPI contract: shadow (undocumented) endpoints + spec hygiene.
+    # (§3d is the graph blast-radius section — do not reuse that label.)
+    from . import openapi as _openapi
+    try:
+        openapi_md = _openapi.render_md(_openapi.analyze(facts, facts.get("target") or "."))
+    except Exception:
+        openapi_md = "_OpenAPI analysis unavailable._"
+    # §4c — findings a reviewer/LLM-reviewer would routinely filter (tagged, never dropped).
+    from . import fpfilter as _fpfilter
+    from . import fixprompt as _fixprompt
+    _fp_counts = {"likely_filtered": sum(1 for f in ((ledger or {}).get("findings") or [])
+                                         if f.get("likely_filtered"))}
+    fpfilter_md = _fpfilter.render_md(ledger or {}, _fp_counts)
+    # §6b — one paste-ready fix instruction per finding, each ending in a VERIFY step.
+    fixprompts_md = _fixprompt.render_md(_fixprompt.build(ledger or {}))
 
     authz = facts.get("authz", {})
     gs = authz.get("guard_summary", {})
@@ -169,6 +194,26 @@ def render(facts: dict, scanners: dict, scan_results: list, probe_manifest: list
         "this repo. Re-run scoped to a subdirectory or with `--exclude` to cover the rest before trusting "
         "an absence of findings.\n" if facts.get("files_truncated") else "")
 
+    # Blast-radius prioritization (only when a graphify graph enriched the ledger). Highest-radius
+    # findings touch the most of the app, so verify those first.
+    blast_section = ""
+    ge = (ledger or {}).get("graph_enrichment")
+    if ge and ge.get("mapped"):
+        ranked = sorted(
+            ((f.get("graph", {}).get("blast_radius", 0), f) for f in (ledger.get("findings") or [])
+             if f.get("graph", {}).get("blast_radius")),
+            key=lambda x: -x[0])
+        rows = "\n".join(
+            f"- **{r}** module(s) depend on → `{f.get('location')}` — {f.get('title')}"
+            for r, f in ranked[:8])
+        blast_section = (
+            f"\n## 3d. ★ Blast radius (graph-derived — verify high-radius findings FIRST)\n\n"
+            f"A graphify knowledge graph mapped {ge['mapped']} finding(s) to code nodes. The more of the "
+            f"app that transitively depends on a vulnerable file, the more a single bug there costs — so "
+            f"triage these top-down:\n\n{rows}\n\n"
+            f"_Source: {ge['graph']} · max radius {ge['max_blast_radius']} across {ge['nodes']} nodes._\n"
+            if rows else "")
+
     return f"""# AGENT BRIEFING — security pass for `{facts.get('target','')}`
 
 > **Scope & authorization.** Defensive self-assessment of the operator's own codebase, run with their
@@ -221,6 +266,14 @@ credentials** — ask the human, never fabricate, never hit production.
 
 **Mass-assignment targets** — this app's privileged model fields (try injecting these into create/update payloads): {", ".join(facts.get("schemas", {}).get("sensitive_fields", [])) or "_none detected_"}  ·  ORMs: {", ".join(facts.get("schemas", {}).get("orms", [])) or "?"}
 
+## 3a. ★★ Attack-surface inventory — TEST IN THIS ORDER
+
+{inventory_md}
+
+## 3e. ★ API contract — shadow endpoints & spec hygiene
+
+{openapi_md}
+
 ## 3b. ★ Access control (who can reach what — your #1 test)
 
 Guard coverage (file-level heuristic): {gs.get("with_visible_guard",0)} with visible guard · {gs.get("no_visible_guard",0)} none visible · {gs.get("unknown",0)} unknown.  Global auth middleware: **{global_auth}**.  Roles in code: {roles_str}
@@ -266,6 +319,7 @@ Production source maps exposed: {client.get("production_source_maps", False)}
 **LLM / AI-agent surface (OWASP LLM Top 10 — prompt injection, insecure output, excessive agency, unbounded):**
 {llm_section}
 
+{blast_section}
 ## 4. Static findings (no running app needed)
 
 Scanners available: {avail}
@@ -280,11 +334,27 @@ Scanners available: {avail}
 Install for fuller coverage:
 {missing}
 
+## 4b. ★★ What a DAST / pentest will report — predicted before you run one
+
+{dast_md}
+
+## 4c. Pre-triage — what a reviewer would filter (tagged, NOT dropped)
+
+{fpfilter_md}
+
 ## 5. Tailored probes (staged — drafts you finalize against §2–§3)
 
 {probe_lines}
 
 Keep these in the repo after you run them — re-running after a fix proves "still blocked, now safer."
+
+## 5b. ★★ Pentest runbook — phased & pre-aimed (opt-in, against an instance you own)
+
+{testplan_md}
+
+## 5c. ★ Fix prompts — paste one straight into your agent
+
+{fixprompts_md}
 
 ## 6. How to work this — verify with a debate, then fix
 

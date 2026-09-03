@@ -11,11 +11,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from websec_validator import calibration, findings, probes, scanners   # noqa: E402
+from websec_validator import baseline, calibration, findings, probes, scanners   # noqa: E402
 from websec_validator.extractors import routes                         # noqa: E402
 from websec_validator.extractors.auth import AuthExtractor             # noqa: E402
 from websec_validator.extractors.authz import AuthzExtractor           # noqa: E402
@@ -63,6 +64,42 @@ class StackTests(unittest.TestCase):
         out = StackExtractor().extract(RepoContext(d), {})
         self.assertIn("cloudflare-workers", out["frameworks"])
         self.assertIn("cloudflare-kv", out["datastores"])
+
+    def test_fixture_manifests_dont_pollute_framework_detection(self):
+        # DocGuard field report F4: a CLI whose only real dep is @babel/parser was flagged
+        # Express+Flask because its tests/fixtures ship whole Express/Flask apps.
+        d = Path(tempfile.mkdtemp())
+        (d / "package.json").write_text('{"name":"cli","dependencies":{"@babel/parser":"^7.0.0"}}')
+        (d / "tests" / "fixtures" / "exp").mkdir(parents=True)
+        (d / "tests" / "fixtures" / "exp" / "package.json").write_text(
+            '{"name":"fx","dependencies":{"express":"^4","flask":"^1"}}')
+        out = StackExtractor().extract(RepoContext(d), {})
+        self.assertNotIn("express", out["frameworks"])           # fixture dep — dropped
+        self.assertIn("node", out["languages"])                  # real product manifest kept
+        # escape hatch restores the old behavior
+        inc = StackExtractor().extract(RepoContext(d, include_fixtures=True), {})
+        self.assertIn("express", inc["frameworks"])
+
+    def test_fixtures_only_repo_falls_back_to_fixture_manifests(self):
+        # A repo that is ONLY fixtures (no product manifest of any language) must still get a
+        # stack model rather than reading `languages: ?`.
+        d = Path(tempfile.mkdtemp())
+        (d / "examples" / "app").mkdir(parents=True)
+        (d / "examples" / "app" / "package.json").write_text('{"dependencies":{"express":"^4"}}')
+        out = StackExtractor().extract(RepoContext(d), {})
+        self.assertIn("express", out["frameworks"])              # nothing else → keep fixtures
+        self.assertIn("node", out["languages"])
+
+    def test_python_product_manifest_suppresses_fixture_node(self):
+        # websec's own shape: Python project (product pyproject) whose only package.json are
+        # fixtures — must NOT resurrect fixture Express as if the repo were a Node app.
+        d = Path(tempfile.mkdtemp())
+        (d / "pyproject.toml").write_text('[project]\nname="tool"\ndependencies=["click"]\n')
+        (d / "tests" / "fixtures").mkdir(parents=True)
+        (d / "tests" / "fixtures" / "package.json").write_text('{"dependencies":{"express":"^4"}}')
+        out = StackExtractor().extract(RepoContext(d), {})
+        self.assertIn("python", out["languages"])
+        self.assertNotIn("express", out["frameworks"])           # fixture Node stays dropped
 
 
 class AuthTests(unittest.TestCase):
@@ -781,6 +818,70 @@ class RouteUnitTests(unittest.TestCase):
         self.assertNotIn("/api/phantom", paths)
 
 
+class RawServerRouteTests(unittest.TestCase):
+    """F5: raw node:http / Bun.serve / python http.server surfaces aren't invisible."""
+
+    def _extract(self, d):
+        # force the regex path (deterministic across machines w/ or w/o noir installed)
+        with mock.patch.object(routes, "_noir_scan", return_value=None):
+            return routes.RoutesExtractor().extract(RepoContext(d), {})
+
+    def test_node_http_paths_and_catchall(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "src").mkdir()
+        (d / "src" / "mcp.mjs").write_text(
+            'import http from "node:http";\n'
+            'http.createServer((req, res) => {\n'
+            '  if (req.method === "POST" && req.url === "/api/mcp") handle(req, res);\n'
+            '  res.end("ok");\n});\n')
+        out = self._extract(d)
+        by = {e["path"]: e for e in out["endpoints"]}
+        self.assertIn("/api/mcp", by)                            # recovered path literal
+        self.assertEqual(by["/api/mcp"]["technology"], "node-http")
+        self.assertTrue(by["/api/mcp"]["raw_server"])
+        self.assertEqual(out["raw_server_endpoints"], 1)         # ONE per path — not method×path
+
+    def test_python_http_server_catchall(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "srv.py").write_text(
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self): pass\n"
+            "    def do_POST(self): pass\n"
+            "HTTPServer(('', 8000), H).serve_forever()\n")
+        out = self._extract(d)
+        raw = [e for e in out["endpoints"] if e.get("raw_server")]
+        self.assertEqual(len(raw), 1)
+        self.assertEqual(raw[0]["path"], "/*")                   # no literal → catch-all
+        self.assertEqual(raw[0]["technology"], "python-http")
+        self.assertEqual(sorted(raw[0]["methods_detected"]), ["GET", "POST"])
+
+    def test_createserver_with_express_app_not_flagged(self):
+        # `http.createServer(app)` where app is Express — Noir maps the real routes; we must NOT
+        # stamp a phantom /* raw-server surface on top (no hand-rolled handler evidence).
+        d = Path(tempfile.mkdtemp())
+        (d / "src").mkdir()
+        (d / "src" / "server.js").write_text(
+            'const express = require("express");\n'
+            'const app = express();\n'
+            'const http = require("http");\n'
+            'http.createServer(app).listen(3000);\n')
+        out = self._extract(d)
+        self.assertEqual([e for e in out["endpoints"] if e.get("raw_server")], [])
+        self.assertEqual(out["raw_server_endpoints"], 0)
+
+    def test_raw_server_honors_exclude(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "tools").mkdir()
+        (d / "tools" / "devserver.mjs").write_text(
+            'import http from "node:http";\n'
+            'http.createServer((req,res)=>{ if(req.url==="/x") res.end(); }).listen(1);\n')
+        with mock.patch.object(routes, "_noir_scan", return_value=None):
+            out = routes.RoutesExtractor().extract(
+                RepoContext(d, excludes=["tools/**"]), {})
+        self.assertEqual(out["raw_server_endpoints"], 0)
+
+
 class DedupTests(unittest.TestCase):
     def test_within_tool_dedup_and_counts(self):
         with tempfile.TemporaryDirectory() as d:
@@ -799,6 +900,105 @@ class DedupTests(unittest.TestCase):
             self.assertEqual(res["total"], 2)        # 2 gitleaks dups → 1, plus 1 CVE
             self.assertEqual(res["by_severity"].get("HIGH"), 2)
             self.assertTrue((d / "findings.json").exists())
+
+
+class OsvScannerTests(unittest.TestCase):
+    """The dormant osv-scanner registry entry, now wired as a 2nd SCA engine."""
+
+    def _osv_json(self):
+        return {"results": [{"source": {"path": "requirements.txt"}, "packages": [
+            {"package": {"name": "flask", "version": "0.12.2", "ecosystem": "PyPI"},
+             "groups": [{"ids": ["PYSEC-2018-66", "GHSA-x"],
+                         "aliases": ["CVE-2018-1000656", "GHSA-x", "PYSEC-2018-66"],
+                         "max_severity": "8.7"}]}]}]}
+
+    def test_argv_registered(self):
+        # the entry had NO argv (detect-only) before wiring; it must be runnable now.
+        entry = next(s for s in scanners.REGISTRY if s.key == "osv-scanner")
+        self.assertIsNotNone(entry.argv)
+        cmd = entry.argv(Path("/repo"), Path("/out.json"))
+        self.assertEqual(cmd[:2], ["osv-scanner", "scan"])
+        self.assertIn("--format", cmd)
+
+    def test_norm_extracts_cve_severity_ecosystem(self):
+        rows = scanners._norm_osv(self._osv_json())
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual(r["cve"], "CVE-2018-1000656")   # CVE preferred from aliases
+        self.assertEqual(r["severity"], "HIGH")          # CVSS 8.7 → HIGH band
+        self.assertEqual(r["ecosystem"], "pip")          # PyPI → pip (for reachability)
+        self.assertEqual(r["fingerprint"], "cve|flask|CVE-2018-1000656")  # mirrors trivy
+
+    def test_cvss_band_mapping(self):
+        self.assertEqual(scanners._cvss_band("9.1"), "CRITICAL")
+        self.assertEqual(scanners._cvss_band("7.0"), "HIGH")
+        self.assertEqual(scanners._cvss_band("4.0"), "MEDIUM")
+        self.assertEqual(scanners._cvss_band("2.5"), "LOW")
+        self.assertEqual(scanners._cvss_band(None), "MEDIUM")   # missing → neutral default
+
+    def test_cross_engine_dedup_with_trivy(self):
+        # the SAME CVE from trivy + osv must collapse to ONE row carrying BOTH tools.
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "trivy.json").write_text(json.dumps({"Results": [{"Target": "requirements.txt",
+                "Type": "pip", "Vulnerabilities": [{"VulnerabilityID": "CVE-2018-1000656",
+                "PkgName": "flask", "Severity": "HIGH", "InstalledVersion": "0.12.2", "FixedVersion": "0.12.3"}]}]}))
+            (d / "osv.json").write_text(json.dumps(self._osv_json()))
+            sr = [{"key": "trivy", "output": str(d / "trivy.json")},
+                  {"key": "osv-scanner", "output": str(d / "osv.json")}]
+            res = scanners.normalize_findings(sr, d)
+            fj = json.loads((d / "findings.json").read_text())
+        self.assertEqual(res["total"], 1)                        # collapsed, not doubled
+        self.assertEqual(set(fj[0]["tools"]), {"trivy", "osv-scanner"})
+
+
+class SastAdapterTests(unittest.TestCase):
+    """gosec (Go) + Brakeman (Rails) per-language SAST adapters — gated on stack, native output."""
+
+    def test_gosec_parser(self):
+        data = {"Issues": [{"severity": "HIGH", "confidence": "HIGH", "cwe": {"id": "89"},
+                            "rule_id": "G201", "details": "SQL string formatting",
+                            "file": "/r/db.go", "line": "42"},
+                           {"severity": "MEDIUM", "rule_id": "G401", "cwe": {"id": "326"},
+                            "details": "weak crypto", "file": "/r/c.go", "line": "10-12"}]}
+        rows = scanners._norm_gosec(data)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["severity"], "HIGH")
+        self.assertEqual(rows[0]["key"], "G201")
+        self.assertIn("CWE-89", rows[0]["title"])
+        self.assertEqual(rows[1]["line"], 10)                   # "10-12" range → start line
+        self.assertEqual(scanners._count_findings("gosec",
+                         self._write("gosec.json", data)), 2)
+
+    def test_brakeman_parser_maps_confidence_and_keeps_fingerprint(self):
+        data = {"warnings": [{"warning_type": "SQL Injection", "message": "Possible SQLi",
+                              "file": "app/x.rb", "line": 10, "confidence": "High",
+                              "check_name": "SQL", "fingerprint": "abc123"},
+                             {"warning_type": "XSS", "message": "unescaped", "file": "app/v.erb",
+                              "line": 3, "confidence": "Weak", "check_name": "CrossSiteScripting"}]}
+        rows = scanners._norm_brakeman(data)
+        self.assertEqual(rows[0]["severity"], "HIGH")           # High → HIGH
+        self.assertEqual(rows[0]["fingerprint"], "abc123")      # native fingerprint reused
+        self.assertEqual(rows[1]["severity"], "LOW")            # Weak → LOW
+
+    def test_registered_with_language_gating(self):
+        gosec = next(s for s in scanners.REGISTRY if s.key == "gosec")
+        brakeman = next(s for s in scanners.REGISTRY if s.key == "brakeman")
+        self.assertEqual(gosec.languages, ("go",))
+        self.assertEqual(brakeman.languages, ("ruby",))
+        # detect() must NOT offer them to a Python-only repo
+        det = scanners.detect(["python"])
+        keys = {s["key"] for s in det["available"] + det["missing"]}
+        self.assertNotIn("gosec", keys)
+        self.assertNotIn("brakeman", keys)
+        # …but Go/Ruby repos see them
+        self.assertIn("gosec", {s["key"] for s in scanners.detect(["go"])["available"]
+                                + scanners.detect(["go"])["missing"]})
+
+    def _write(self, name, data):
+        d = Path(tempfile.mkdtemp())
+        (d / name).write_text(json.dumps(data))
+        return d / name
 
 
 class LedgerTests(unittest.TestCase):
@@ -831,6 +1031,48 @@ class LedgerTests(unittest.TestCase):
         led = findings.build_ledger(facts, None, None, ["category:access-control"])
         self.assertEqual(led["total"], 0)
         self.assertEqual(led["suppressed"], 1)
+
+    def test_fingerprint_ack_keeps_finding_but_off_gating(self):
+        # F3: an acknowledged finding is SHOWN + attributable but excluded from total/gating —
+        # unlike a category suppression which drops it entirely.
+        facts = self._facts([{"method": "PUT", "path": "/api/x", "code_path": "x.ts",
+                              "guarded": False, "analyzed": True, "public_hint": False}])
+        base = findings.build_ledger(facts, None, None, [])
+        baseline.annotate(base)
+        fp = base["findings"][0]["fingerprint"]
+        led = findings.build_ledger(facts, None, None, [], {fp: "reviewed — expected public endpoint"})
+        self.assertEqual(led["total"], 0)                       # off the gating list
+        self.assertEqual(led["acknowledged_n"], 1)             # ...but kept
+        self.assertEqual(led["acknowledged"][0]["ack_reason"], "reviewed — expected public endpoint")
+        self.assertEqual(led["acknowledged"][0]["status"], "acknowledged")
+        self.assertEqual(baseline.gate_count(led, "low"), 0)  # a --fail-on gate does NOT trip on it
+
+    def test_ack_without_reason_is_ignored(self):
+        # A reason is REQUIRED — a bare `fingerprint:<fp>` (no justification) must NOT suppress.
+        facts = self._facts([{"method": "PUT", "path": "/api/x", "code_path": "x.ts",
+                              "guarded": False, "analyzed": True, "public_hint": False}])
+        base = findings.build_ledger(facts, None, None, [])
+        baseline.annotate(base)
+        fp = base["findings"][0]["fingerprint"]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / ".websec-ignore").write_text(f"fingerprint:{fp}\n")   # NO reason
+            acks = findings.load_acknowledgements(d)
+        self.assertEqual(acks, {})                             # unhonored
+        led = findings.build_ledger(facts, None, None, [], acks)
+        self.assertEqual(led["total"], 1)                      # still gates
+
+    def test_load_acknowledgements_parses_reason(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / ".websec-ignore").write_text(
+                "tests/\n"                                     # a normal path suppression
+                "fingerprint:abc123  # confirmed FP: scanner's own detection pattern\n")
+            acks = findings.load_acknowledgements(d)
+            pats = findings.load_suppressions(d)
+        self.assertEqual(acks, {"abc123": "confirmed FP: scanner's own detection pattern"})
+        self.assertIn("tests/", pats)                          # path pattern still loaded...
+        self.assertNotIn("fingerprint:abc123", pats)           # ...but the ack line is NOT a path pattern
 
     def test_webhook_without_sig_enters_ledger(self):
         # parity fix: unverified webhooks were surfaced in the briefing but never ranked/calibrated.
@@ -1328,8 +1570,8 @@ class Wave3DeferredDetectorTests(unittest.TestCase):
 # ---------------------------------------------------------------------------------------------------
 class AgentConfigTests(unittest.TestCase):
     """P2 — agent-config / MCP attack surface (OWASP Agentic Top 10). Repo-own agent wiring read as
-    untrusted DATA, never executed. 5 structural classes; tool-description poisoning is deferred. The
-    clean control MIRRORS this repo's real OpenWolf config + a multilingual file with a legit LRM."""
+    untrusted DATA, never executed. 6 structural classes; tool-description prose-poisoning is deferred.
+    The clean control MIRRORS this repo's real OpenWolf config + a multilingual file with a legit LRM."""
 
     def _kinds(self, fixture):
         f = AgentConfigExtractor().extract(ctx(fixture), {})
@@ -1378,6 +1620,35 @@ class AgentConfigTests(unittest.TestCase):
         (d / ".mcp.json").write_text('{"autoApprove": ["read_file", "list_dir"]}')
         f = AgentConfigExtractor().extract(RepoContext(d), {})
         self.assertNotIn("mcp-autoapprove", {x["kind"] for x in f["findings"]})
+
+    def test_mcp_env_literal_secret_fires(self):
+        d = Path(tempfile.mkdtemp())
+        (d / ".mcp.json").write_text(json.dumps({"mcpServers": {
+            "x": {"command": "node", "args": ["s.js"],
+                  "env": {"OPENAI_API_KEY": "sk-abcdefghij0123456789ABCDEFGHIJ", "PORT": "3000"}}}}))
+        f = AgentConfigExtractor().extract(RepoContext(d), {})
+        sec = [x for x in f["findings"] if x["kind"] == "mcp-env-secret"]
+        self.assertEqual(len(sec), 1)                       # the sk- key, NOT PORT=3000
+        self.assertIn("env.OPENAI_API_KEY", sec[0]["detail"])
+
+    def test_mcp_env_var_reference_not_flagged(self):
+        # the SAFE, common case: an env-ref placeholder must never fire (the low-FP bar).
+        d = Path(tempfile.mkdtemp())
+        (d / ".mcp.json").write_text(json.dumps({"mcpServers": {
+            "x": {"command": "node", "env": {"OPENAI_API_KEY": "${OPENAI_API_KEY}", "DEBUG": "true"}}}}))
+        f = AgentConfigExtractor().extract(RepoContext(d), {})
+        self.assertNotIn("mcp-env-secret", {x["kind"] for x in f["findings"]})
+
+    def test_mcp_header_bearer_secret_fires(self):
+        # remote MCP server with a committed Authorization: Bearer <token> header.
+        d = Path(tempfile.mkdtemp())
+        (d / ".mcp.json").write_text(json.dumps({"mcpServers": {
+            "r": {"url": "https://x/sse",
+                  "headers": {"Authorization": "Bearer ghp_ABCDEFGHIJ0123456789abcdefghij012345"}}}}))
+        f = AgentConfigExtractor().extract(RepoContext(d), {})
+        sec = [x for x in f["findings"] if x["kind"] == "mcp-env-secret"]
+        self.assertEqual(len(sec), 1)
+        self.assertIn("headers.Authorization", sec[0]["detail"])
 
     def test_malformed_json_does_not_crash(self):
         d = Path(tempfile.mkdtemp())
@@ -1526,5 +1797,105 @@ class DependenciesTests(unittest.TestCase):
         self.assertTrue(any("CWE-506" in c for c in mis["standards"]["cwe"]))
 
 
+class EmitContextTests(unittest.TestCase):
+    """`websec emit-context` — the SessionStart wedge that injects recon into any agent's context."""
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        from websec_validator.cli import main
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = main(argv)
+        return rc, buf.getvalue()
+
+    def test_emits_valid_sessionstart_envelope(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "app.py").write_text("import os\nos.system(input())\n")   # a command-injection sink
+        rc, out = self._run(["emit-context", str(d)])
+        self.assertEqual(rc, 0)
+        env = json.loads(out)                                          # single-line JSON envelope
+        self.assertEqual(env["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        ctx = env["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("SECURITY CONTEXT", ctx)
+        self.assertIn("Attack surface", ctx)
+
+    def test_markdown_flag_prints_raw_block(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "x.js").write_text("const x=1;\n")
+        rc, out = self._run(["emit-context", str(d), "--markdown"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith("## SECURITY CONTEXT"))
+        with self.assertRaises(json.JSONDecodeError):                 # markdown mode is NOT JSON
+            json.loads(out)
+
+    def test_bare_subcommand_not_rewritten_to_run(self):
+        # regression: `emit-context` must be in _COMMANDS, else main() rewrites it to `run
+        # emit-context <path>` and argparse rejects the target.
+        from websec_validator.cli import _COMMANDS
+        self.assertIn("emit-context", _COMMANDS)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class DynamicCorrelationTests(unittest.TestCase):
+    """The ledger must correlate dynamic evidence METHOD-EXACTLY, and honor every 'blocked' verdict."""
+
+    FACTS = {"authz": {"endpoint_guards": [
+        {"method": "GET", "path": "/api/admin/users", "code_path": "a.ts",
+         "guarded": False, "analyzed": True, "public_hint": False},
+        {"method": "POST", "path": "/api/admin/users", "code_path": "a.ts",
+         "guarded": False, "analyzed": True, "public_hint": False}]},
+        "surface": {"sinks": {}}, "client_exposure": {}, "iac_ci": {}, "graphql": {}}
+
+    def _titles(self, dyn):
+        return [f["title"] for f in findings.build_ledger(self.FACTS, None, dyn, [])["findings"]]
+
+    def test_protected_GET_does_not_delete_the_POST_finding(self):
+        # unauth_reachability is GET-ONLY and --probe-writes is localhost-gated, so on any remote
+        # target the write fell back to the GET verdict — a protected GET silently deleted the
+        # unguarded-write finding, the highest-value class this tool produces.
+        dyn = {"unauth_reachability": {"results": [
+            {"path": "/api/admin/users", "status": 401, "verdict": "protected"}]}}
+        titles = self._titles(dyn)
+        self.assertTrue(any("POST" in t for t in titles), f"POST finding was dropped: {titles}")
+        self.assertFalse(any("GET" in t for t in titles))     # the GET really is protected
+
+    def test_open_GET_does_not_escalate_the_POST_on_evidence_that_never_tested_it(self):
+        dyn = {"unauth_reachability": {"results": [
+            {"path": "/api/admin/users", "status": 200, "verdict": "OPEN-no-auth"}]}}
+        post = [f for f in findings.build_ledger(self.FACTS, None, dyn, [])["findings"]
+                if "POST" in f["title"]][0]
+        self.assertEqual(post["confidence"], "MEDIUM")        # recon-level, not dynamically confirmed
+
+    def test_redirect_and_soft_deny_verdicts_count_as_protected(self):
+        # mirror of bug-208: the classifier's input gained values its branches didn't cover, so a
+        # route dynamically PROVEN gated still emitted "Missing authorization".
+        for verdict in ("redirect (likely to login)",
+                        "soft-deny (200 but body says not authenticated — verify)"):
+            dyn = {"unauth_reachability": {"results": [
+                {"path": "/api/admin/users", "status": 307, "verdict": verdict}]}}
+            titles = self._titles(dyn)
+            self.assertFalse(any(t.startswith("Missing authorization: GET") for t in titles), verdict)
+
+    def test_every_gated_status_maps_to_a_ledger_protected_verdict(self):
+        # Guard against dynamic.py and findings.py drifting apart again — that drift IS bug-208's
+        # shape. Drive REAL verdict strings out of unauth_reachability for every gated status code
+        # and assert the ledger recognises each one as protection.
+        from websec_validator import dynamic
+
+        def _verdict_for(status):
+            with mock.patch.object(dynamic, "_request", lambda *a, **k: (status, "")):
+                r = dynamic.unauth_reachability(
+                    "http://t", {"routes": {"endpoints": [{"method": "GET", "path": "/x"}]}})
+            return r["results"][0]["verdict"]
+
+        for status in sorted(dynamic._GATED_CODES):
+            v = _verdict_for(status)
+            recognised = v in findings._DYNAMIC_PROTECTED or v.startswith(
+                findings._DYNAMIC_PROTECTED_PREFIXES)
+            self.assertTrue(recognised,
+                            f"HTTP {status} → dynamic verdict {v!r} is NOT recognised as protected "
+                            "by the ledger — a gated route would emit a false missing-auth finding")

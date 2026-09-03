@@ -4,6 +4,7 @@
   - rate-limit probe is FACTS-driven (bug-067)
 Stdlib unittest only:  python3 -m unittest discover -s tests
 """
+import http.server
 import json
 import shutil
 import subprocess
@@ -43,6 +44,64 @@ def _fake_request(method, url, token=None, timeout=20, data=None, cookie=None):
     return 404, ""
 
 
+def _start_server(handler_cls):
+    """Start a throwaway HTTP server for probe tests. ThreadingHTTPServer + allow_reuse_address +
+    server_close: a single-threaded TCPServer with a leaked listening socket made these tests flaky
+    (ConnectionReset / address-in-use), and FLAKY SECURITY TESTS GET MUTED — which is exactly how
+    bug-208 shipped. Returns (base_url, shutdown_callable)."""
+    import http.server
+    import socketserver
+    import threading
+
+    class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), handler_cls)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def _stop():
+        srv.shutdown()
+        srv.server_close()          # release the listening socket — the leak that caused flakiness
+
+    return f"http://127.0.0.1:{srv.server_address[1]}", _stop
+
+
+class _DrainingHandler(http.server.BaseHTTPRequestHandler):
+    """Base handler that always CONSUMES the request body before responding.
+
+    A server that answers a POST with a 3xx without reading the body resets the connection — that is
+    real-world behavior (it is how bug-209 was found), but in tests it makes every probe flaky. Drain
+    first, then let the subclass reply."""
+
+    def log_message(self, *a):
+        pass
+
+    def _drain(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+        except Exception:
+            pass
+
+    def send_body(self, code, body=b"", ctype="application/json"):
+        self._drain()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def send_redirect(self, location="/login", code=307):
+        self._drain()
+        self.send_response(code)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
 class ForgedTokenBypassTests(unittest.TestCase):
     def test_detects_only_the_real_bypass(self):
         with mock.patch.object(dynamic, "_request", _fake_request):
@@ -71,6 +130,38 @@ class LedgerForgedBypassTests(unittest.TestCase):
         self.assertEqual(len(hit), 1)
         self.assertEqual(hit[0]["severity"], "CRITICAL")
         self.assertEqual(hit[0]["attack_class"], "unsafe-auth-decoder")
+
+
+class SbomEmissionTests(unittest.TestCase):
+    def test_skips_gracefully_when_trivy_absent(self):
+        with mock.patch.object(scanners.shutil, "which", return_value=None):
+            with tempfile.TemporaryDirectory() as d:
+                r = scanners.write_sbom(Path(d), Path(d), "cyclonedx")
+        self.assertFalse(r["available"])
+        self.assertIn("trivy", r["reason"])
+
+    def test_unknown_format_defaults_to_cyclonedx(self):
+        # bad --sbom value must not crash the format lookup (argparse guards the CLI, but the
+        # function is called elsewhere too)
+        with mock.patch.object(scanners.shutil, "which", return_value=None):
+            with tempfile.TemporaryDirectory() as d:
+                r = scanners.write_sbom(Path(d), Path(d), "bogus")
+        self.assertFalse(r["available"])   # trivy absent → skip, but no KeyError on the format
+
+    @unittest.skipUnless(shutil.which("trivy"), "trivy required")
+    def test_emits_valid_cyclonedx_with_components(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "requirements.txt").write_text("requests==2.20.0\nflask==1.0.0\n")
+            r = scanners.write_sbom(d, d, "cyclonedx")
+            self.assertTrue(r["available"])
+            self.assertEqual(r["path"], "sbom.cdx.json")
+            sbom = json.loads((d / "sbom.cdx.json").read_text())
+        self.assertEqual(sbom.get("bomFormat"), "CycloneDX")
+        names = {c.get("name") for c in sbom.get("components", [])}
+        self.assertIn("flask", names)
+        self.assertIn("requests", names)
+        self.assertGreaterEqual(r["components"], 2)
 
 
 class ScannerHygieneTests(unittest.TestCase):
@@ -161,6 +252,121 @@ class ScannerHygieneTests(unittest.TestCase):
         self.assertIn("local-only", by_file["secret.local"]["title"])
         self.assertEqual(by_file["src/real.ts"]["severity"], "HIGH")           # tracked → unchanged
         self.assertEqual(summary["local_only_downgraded"], 1)
+
+    def test_user_exclude_reaches_scanner_findings(self):
+        # DocGuard field report F2: `--exclude 'tests/**'` was honored by recon but gitleaks
+        # findings under tests/ still surfaced as HIGH. Gitleaks has no path-exclude flag, so
+        # the normalize_findings post-filter must enforce the user contract.
+        gl = [{"RuleID": "stripe-access-token", "Description": "Stripe Access Token",
+               "File": "tests/security.test.mjs", "StartLine": 3, "Secret": "sk_live_x", "Match": "sk_live_x"},
+              {"RuleID": "stripe-access-token", "Description": "Stripe Access Token",
+               "File": "src/billing.ts", "StartLine": 9, "Secret": "sk_live_y", "Match": "sk_live_y"}]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "gitleaks.json").write_text(json.dumps(gl))
+            res = [{"key": "gitleaks", "output": str(d / "gitleaks.json"),
+                    "name": "Gitleaks", "category": "secrets"}]
+            summary = scanners.normalize_findings(res, d, target=d, excludes=["tests/**"])
+            files = [f["file"] for f in json.loads((d / "findings.json").read_text())]
+        self.assertNotIn("tests/security.test.mjs", files)   # excluded — the fixed contract
+        self.assertIn("src/billing.ts", files)               # product finding survives
+        self.assertEqual(summary["user_excluded_dropped"], 1)
+
+    def test_user_exclude_matches_absolute_paths_and_bare_dirs(self):
+        # Trivy/Semgrep can emit ABSOLUTE paths; a bare-dir exclude ('tests') must match via
+        # the same substring semantics RepoContext._excluded uses for recon.
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            abs_file = str(d / "tests" / "fixture.py")
+            trivy = {"Results": [{"Target": abs_file, "Secrets": [
+                {"RuleID": "aws-access-token", "Title": "AWS key",
+                 "Match": "AKIA" + "E" * 16, "StartLine": 1}]}]}
+            (d / "trivy.json").write_text(json.dumps(trivy))
+            res = [{"key": "trivy", "output": str(d / "trivy.json"), "name": "Trivy", "category": "sca"}]
+            summary = scanners.normalize_findings(res, d, target=d, excludes=["tests"])
+            files = [f["file"] for f in json.loads((d / "findings.json").read_text())]
+        self.assertEqual(files, [])
+        self.assertEqual(summary["user_excluded_dropped"], 1)
+
+    def test_no_excludes_drops_nothing(self):
+        gl = [{"RuleID": "stripe-access-token", "Description": "Stripe Access Token",
+               "File": "tests/security.test.mjs", "StartLine": 3, "Secret": "sk_live_x", "Match": "sk_live_x"}]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "gitleaks.json").write_text(json.dumps(gl))
+            res = [{"key": "gitleaks", "output": str(d / "gitleaks.json"),
+                    "name": "Gitleaks", "category": "secrets"}]
+            summary = scanners.normalize_findings(res, d, target=d)
+        self.assertEqual(summary["user_excluded_dropped"], 0)
+        self.assertEqual(summary["total"], 1)
+
+
+class FixtureScopingTests(unittest.TestCase):
+    """DocGuard field report F1: test/example/fixture code is not the product's attack surface."""
+
+    GL = [{"RuleID": "stripe-access-token", "Description": "Stripe Access Token",
+           "File": "tests/security.test.mjs", "StartLine": 3, "Secret": "sk_live_x", "Match": "sk_live_x"},
+          {"RuleID": "stripe-access-token", "Description": "Stripe Access Token",
+           "File": "src/billing.ts", "StartLine": 9, "Secret": "sk_live_y", "Match": "sk_live_y"}]
+
+    def _normalize(self, include_fixtures):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "gitleaks.json").write_text(json.dumps(self.GL))
+            res = [{"key": "gitleaks", "output": str(d / "gitleaks.json"),
+                    "name": "Gitleaks", "category": "secrets"}]
+            summary = scanners.normalize_findings(res, d, target=d,
+                                                  include_fixtures=include_fixtures)
+            by_file = {f["file"]: f for f in json.loads((d / "findings.json").read_text())}
+        return summary, by_file
+
+    def test_fixture_secret_demoted_not_dropped(self):
+        summary, by_file = self._normalize(include_fixtures=False)
+        f = by_file["tests/security.test.mjs"]
+        self.assertEqual(f["severity"], "LOW")                    # demoted...
+        self.assertIn("test/fixture", f["title"])                 # ...and annotated
+        self.assertEqual(by_file["src/billing.ts"]["severity"], "HIGH")   # product secret untouched
+        self.assertEqual(summary["test_fixture_downgraded"], 1)
+
+    def test_include_fixtures_keeps_full_severity(self):
+        summary, by_file = self._normalize(include_fixtures=True)
+        self.assertEqual(by_file["tests/security.test.mjs"]["severity"], "HIGH")
+        self.assertEqual(summary["test_fixture_downgraded"], 0)
+
+    def test_fixture_routes_split_out_but_kept_in_facts(self):
+        from websec_validator.extractors import routes
+        from websec_validator.extractors.base import RepoContext
+        d = Path(tempfile.mkdtemp())
+        (d / "src").mkdir()
+        (d / "examples").mkdir()
+        (d / "tests").mkdir()
+        (d / "src" / "index.js").write_text("router.get('/api/real', h);\n")
+        (d / "examples" / "app.js").write_text("router.post('/api/demo', h);\n")
+        (d / "tests" / "server.test.js").write_text("router.get('/api/test-only', h);\n")
+        with mock.patch.object(routes, "_noir_scan", return_value=None):
+            out = routes.RoutesExtractor().extract(RepoContext(d), {})
+            inc = routes.RoutesExtractor().extract(RepoContext(d, include_fixtures=True), {})
+        paths = {e["path"] for e in out["endpoints"]}
+        self.assertEqual(paths, {"/api/real"})                    # fixtures out of the surface
+        self.assertEqual(out["fixture_excluded"], 2)
+        fx = {e["path"] for e in out["fixture_endpoints"]}
+        self.assertEqual(fx, {"/api/demo", "/api/test-only"})     # ...but kept, auditable
+        self.assertIn("fixture_note", out)
+        inc_paths = {e["path"] for e in inc["endpoints"]}
+        self.assertEqual(inc_paths, {"/api/real", "/api/demo", "/api/test-only"})
+        self.assertNotIn("fixture_excluded", inc)
+
+    def test_tenant_ignores_fixture_files(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "src").mkdir()
+        (d / "tests").mkdir()
+        (d / "src" / "app.js").write_text("const x = 1;\n")
+        (d / "tests" / "app.test.js").write_text("groupId; groupId; groupId; groupId;\n")
+        got = TenantExtractor().extract(RepoContext(d), {"routes": {"endpoints": []}})
+        self.assertEqual(got["candidates"], [])                   # fixture-only key → no candidate
+        inc = TenantExtractor().extract(RepoContext(d, include_fixtures=True),
+                                        {"routes": {"endpoints": []}})
+        self.assertTrue(any(c["key"] == "groupId" for c in inc["candidates"]))
 
 
 class CrossTenantNumericIdTests(unittest.TestCase):
@@ -439,3 +645,447 @@ class DeferredFixTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HistoryOnlySecretTests(unittest.TestCase):
+    """A committed secret whose file was later DELETED is still leaked — say so explicitly."""
+
+    def test_missing_file_is_tagged_history_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw = [{"tool": "gitleaks", "category": "secret", "file": "deleted.js",
+                    "title": "secret: token"}]
+            n = scanners._annotate_history_only_secrets(raw, Path(d))
+        self.assertEqual(n, 1)
+        self.assertTrue(raw[0]["history_only"])
+        self.assertIn("HISTORY-ONLY", raw[0]["title"])
+        self.assertIn("rotated", raw[0]["title"].lower())
+
+    def test_file_still_present_is_not_tagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "live.js").write_text("x")
+            raw = [{"tool": "gitleaks", "category": "secret", "file": "live.js",
+                    "title": "secret: token"}]
+            n = scanners._annotate_history_only_secrets(raw, Path(d))
+        self.assertEqual(n, 0)
+        self.assertNotIn("history_only", raw[0])
+
+    def test_guard_is_the_field_not_a_title_substring(self):
+        # regression: provider notes already say "...does NOT scrub pushed history", which a
+        # substring guard mistook for "already annotated" and silently skipped the tag.
+        with tempfile.TemporaryDirectory() as d:
+            raw = [{"tool": "gitleaks", "category": "secret", "file": "gone.js",
+                    "title": "secret: token — ROTATE FIRST; deleting does NOT scrub pushed history."}]
+            n = scanners._annotate_history_only_secrets(raw, Path(d))
+        self.assertEqual(n, 1)                       # still tagged despite 'history' in the title
+        self.assertTrue(raw[0]["history_only"])
+
+    def test_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw = [{"tool": "gitleaks", "category": "secret", "file": "gone.js", "title": "s"}]
+            scanners._annotate_history_only_secrets(raw, Path(d))
+            n2 = scanners._annotate_history_only_secrets(raw, Path(d))
+        self.assertEqual(n2, 0)                      # no double-append
+        self.assertEqual(raw[0]["title"].count("HISTORY-ONLY"), 1)
+
+    def test_trivy_secrets_are_not_tagged(self):
+        # trivy scans the WORKING TREE, so "file missing" carries no history meaning there.
+        with tempfile.TemporaryDirectory() as d:
+            raw = [{"tool": "trivy", "category": "secret", "file": "gone.js", "title": "s"}]
+            n = scanners._annotate_history_only_secrets(raw, Path(d))
+        self.assertEqual(n, 0)
+
+
+class VerifySecretsOptInTests(unittest.TestCase):
+    """TruffleHog live verification — powerful, but it egresses credentials, so it is OPT-IN ONLY."""
+
+    def _run(self, **kw):
+        with mock.patch.object(scanners.shutil, "which", return_value="/usr/bin/x"), \
+             mock.patch.object(scanners.subprocess, "run") as m, \
+             tempfile.TemporaryDirectory() as d:
+            m.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+            return [r["key"] for r in scanners.run_available(Path(d), Path(d), ["python"], **kw)]
+
+    def test_never_runs_by_default_even_when_installed(self):
+        # THE safety property: verification sends the found credential to a third-party API. It must
+        # never happen because the binary merely exists on PATH.
+        self.assertNotIn("trufflehog", self._run())
+
+    def test_runs_only_when_explicitly_opted_in(self):
+        self.assertIn("trufflehog", self._run(verify_secrets=True))
+
+    def test_verified_secret_outranks_unverified(self):
+        rows = scanners._norm_trufflehog([
+            {"DetectorName": "AWS", "Verified": True,
+             "SourceMetadata": {"Data": {"Filesystem": {"file": "a.py", "line": 3}}}},
+            {"DetectorName": "Slack", "Verified": False,
+             "SourceMetadata": {"Data": {"Filesystem": {"file": "b.py", "line": 9}}}},
+        ])
+        self.assertEqual(rows[0]["severity"], "CRITICAL")     # authenticated against the provider
+        self.assertTrue(rows[0]["verified"])
+        self.assertIn("VERIFIED LIVE", rows[0]["title"])
+        self.assertEqual(rows[1]["severity"], "MEDIUM")       # matched, liveness unproven
+        self.assertFalse(rows[1]["verified"])
+
+    def test_jsonl_counting_does_not_use_whole_file_json(self):
+        # trufflehog emits JSON-LINES; a whole-file json.loads raises and would silently report 0.
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "trufflehog.json"
+            f.write_text('{"DetectorName":"AWS","Verified":true}\n{"DetectorName":"GH"}\n')
+            self.assertEqual(scanners._count_findings("trufflehog", f), 2)
+
+    def test_jsonl_is_parsed_by_normalize(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "trufflehog.json").write_text(
+                '{"DetectorName":"AWS","Verified":true,'
+                '"SourceMetadata":{"Data":{"Filesystem":{"file":"a.py","line":1}}}}\n'
+                'not-json-progress-line\n')
+            res = scanners.normalize_findings(
+                [{"key": "trufflehog", "output": str(d / "trufflehog.json"),
+                  "name": "TruffleHog", "category": "secrets"}], d, target=d)
+        self.assertEqual(res["total"], 1)                     # parsed despite the junk line
+        self.assertEqual(res["by_severity"].get("CRITICAL"), 1)
+
+    def test_registered_as_opt_in(self):
+        self.assertIn("trufflehog", scanners._OPT_IN_SCANNERS)
+
+
+class RedirectAuthJudgmentTests(unittest.TestCase):
+    """Field report: `websec dynamic --unauth` reported 26 endpoints (incl. /api/platform-admin/
+    secrets) as OPEN-no-auth because _request followed a 307 → /login and scored the login page's
+    200. A redirect-to-login is the app CORRECTLY refusing access; it must never read as 'open'."""
+
+    def _server(self):
+        class H(_DrainingHandler):
+            def do_GET(self):
+                if self.path == "/login":
+                    return self.send_body(200, b"<html><body>Please log in</body></html>", "text/html")
+                return self.send_redirect("/login")
+
+            def do_POST(self):
+                return self.send_redirect("/login")
+
+        base, stop = _start_server(H)
+        self.addCleanup(stop)
+        return base
+
+    def test_request_does_not_follow_redirects(self):
+        base = self._server()
+        code, body = dynamic._request("GET", base + "/api/secrets", token=None, timeout=5)
+        self.assertEqual(code, 307)                          # the real status, not the login 200
+        self.assertNotIn("log in", body.lower())             # never the login page body
+
+    def test_unauth_reachability_scores_redirect_as_protected_not_open(self):
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "GET", "path": "/api/platform-admin/secrets"}]}}
+        r = dynamic.unauth_reachability(base, facts)
+        self.assertEqual(r["open_no_auth"], [])              # THE bug: was reported OPEN
+        self.assertEqual(r["results"][0]["verdict"], "redirect (likely to login)")
+        self.assertEqual(r["results"][0]["status"], 307)
+
+    def test_write_enforcement_scores_redirect_as_enforced_not_executed(self):
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "POST", "path": "/api/users"}]}}
+        r = dynamic.write_auth_enforcement(base, facts)
+        self.assertEqual(r["executed_unauth"], [])           # was a CRITICAL false positive
+        self.assertEqual(r["results"][0]["verdict"], "auth-enforced")
+
+    def test_forged_token_redirect_is_not_a_bypass(self):
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "GET", "path": "/api/admin"}]}}
+        r = dynamic.forged_token_bypass(base, facts)
+        self.assertEqual(r.get("bypassed", []), [])          # 307 ∉ _REACHED_HANDLER
+
+
+class AuthVerdictMatrixTests(unittest.TestCase):
+    """End-to-end verdict matrix against a REAL server covering every auth-response shape.
+
+    The bug-208 fix must not OVER-correct: a genuinely open endpoint has to stay caught. This runs
+    all shapes at once so a future change that silences true positives (or resurrects the redirect
+    FP) fails here. No mocking of _request — mocked tests are what let bug-208 ship."""
+
+    PATHS = ["/api/public-data", "/api/protected", "/api/redirected",
+             "/api/flaky", "/api/throttled", "/api/empty"]
+
+    def _server(self):
+        import json as _json
+
+        class H(_DrainingHandler):
+            def route(self):
+                p = self.path
+                if p == "/login":
+                    return self.send_body(200, b"<html>login</html>", "text/html")
+                if p == "/api/public-data":
+                    return self.send_body(200, _json.dumps({"items": [1, 2, 3]}).encode())
+                if p == "/api/protected":
+                    return self.send_body(401, b'{"error":"unauthorized"}')
+                if p == "/api/redirected":
+                    return self.send_redirect("/login")
+                if p == "/api/flaky":
+                    return self.send_body(500, b'{"error":"boom"}')
+                if p == "/api/throttled":
+                    return self.send_body(429, b'{"error":"slow down"}')
+                if p == "/api/empty":
+                    return self.send_body(200, b"")
+                return self.send_body(404, b'{"error":"nf"}')
+
+            do_GET = do_POST = route
+
+        base, stop = _start_server(H)
+        self.addCleanup(stop)
+        return base
+
+    def test_unauth_reachability_verdict_matrix(self):
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "GET", "path": p} for p in self.PATHS]}}
+        by = {r["path"]: r for r in dynamic.unauth_reachability(base, facts)["results"]}
+        self.assertEqual(by["/api/public-data"]["verdict"], "OPEN-no-auth")   # TRUE positive kept
+        self.assertEqual(by["/api/protected"]["verdict"], "protected")
+        self.assertEqual(by["/api/redirected"]["verdict"], "redirect (likely to login)")
+        self.assertEqual(by["/api/empty"]["verdict"], "open-empty")
+        self.assertTrue(by["/api/flaky"]["verdict"].startswith("http-"))      # 500 inconclusive
+        self.assertTrue(by["/api/throttled"]["verdict"].startswith("http-"))  # 429 not "open"
+
+    def test_only_the_genuinely_open_endpoint_is_flagged_open(self):
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "GET", "path": p} for p in self.PATHS]}}
+        r = dynamic.unauth_reachability(base, facts)
+        self.assertEqual([x["path"] for x in r["open_no_auth"]], ["/api/public-data"])
+
+    def test_write_enforcement_verdict_matrix(self):
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "POST", "path": p} for p in self.PATHS]}}
+        by = {r["path"]: r for r in dynamic.write_auth_enforcement(base, facts)["results"]}
+        self.assertEqual(by["/api/public-data"]["verdict"], "EXECUTED-UNAUTH")  # TRUE positive kept
+        self.assertEqual(by["/api/protected"]["verdict"], "auth-enforced")
+        self.assertEqual(by["/api/redirected"]["verdict"], "auth-enforced")     # bug-208
+        self.assertTrue(by["/api/flaky"]["verdict"].startswith("http-"))        # 500 NOT "no gate"
+        self.assertTrue(by["/api/throttled"]["verdict"].startswith("http-"))
+
+
+class DynamicVerdictHardeningTests(unittest.TestCase):
+    """Release-audit fixes: five ways a transport/protocol reality became a wrong security verdict.
+
+    All exercise a REAL server — the bug-208 lesson is that mocking _request encodes the bug."""
+
+    def _server(self):
+        import json as _json
+
+        class H(_DrainingHandler):
+            def route(self):
+                p = self.path
+                if p == "/login":
+                    return self.send_body(200, b"<html>login</html>", "text/html")
+                if p == "/api/softdeny":     # 200 that MEANS denied
+                    return self.send_body(200, b'{"user":null,"error":"not authenticated"}')
+                if p == "/api/redirected":
+                    return self.send_redirect("/login")
+                if p == "/api/nomethod":     # router-level 405, before any auth middleware
+                    return self.send_body(405, b'{"error":"method not allowed"}')
+                if p == "/api/open":
+                    return self.send_body(200, _json.dumps({"items": [1, 2]}).encode())
+                return self.send_body(404, b"{}")
+
+            do_GET = do_POST = route
+
+        base, stop = _start_server(H)
+        self.addCleanup(stop)
+        return base
+
+    def test_200_soft_deny_is_not_reported_open(self):
+        # the OTHER half of bug-208: a 200 saying "not authenticated" is a refusal, not access.
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "GET", "path": "/api/softdeny"}]}}
+        r = dynamic.unauth_reachability(base, facts)
+        self.assertIn("soft-deny", r["results"][0]["verdict"])
+        self.assertEqual(r["open_no_auth"], [])
+
+    def test_genuinely_open_endpoint_is_still_reported(self):
+        # the soft-deny detector must not over-correct and hide a real finding
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "GET", "path": "/api/open"}]}}
+        r = dynamic.unauth_reachability(base, facts)
+        self.assertEqual([x["path"] for x in r["open_no_auth"]], ["/api/open"])
+
+    def test_405_is_not_evidence_of_a_missing_auth_gate(self):
+        # a 405 comes from the ROUTER, before auth middleware — it says nothing about authorization
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "POST", "path": "/api/nomethod"}]}}
+        r = dynamic.write_auth_enforcement(base, facts)
+        self.assertIn("inconclusive", r["results"][0]["verdict"])
+        self.assertEqual(r["no_auth_gate"], [])
+
+    def test_forged_token_probe_runs_on_redirect_gated_apps(self):
+        # cookie-session apps (Next-Auth/Django/Rails) redirect instead of 401. Before _GATED_CODES
+        # the baseline check skipped every route → tested=0 → "all rejected" (a false all-clear).
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "GET", "path": "/api/redirected"}]}}
+        r = dynamic.forged_token_bypass(base, facts)
+        self.assertEqual(r["tested"], 1)
+        self.assertFalse(r["inconclusive"])
+
+    def test_nothing_gated_reports_inconclusive_not_pass(self):
+        base = self._server()
+        facts = {"routes": {"endpoints": [{"method": "GET", "path": "/api/open"}]}}
+        r = dynamic.forged_token_bypass(base, facts)
+        self.assertTrue(r["inconclusive"])
+        self.assertIn("INCONCLUSIVE", r["summary"])
+        self.assertNotIn("all rejected", r["summary"])
+
+    def test_unreachable_target_is_not_an_all_clear(self):
+        # a typo'd --target or an app that isn't up must never read as "all gated · trustworthy"
+        facts = {"routes": {"endpoints": [{"method": "GET", "path": f"/api/x{i}"} for i in range(3)]}}
+        r = dynamic.unauth_reachability("http://127.0.0.1:1", facts)
+        self.assertTrue(r["target_unreachable"])
+        self.assertFalse(r["authn_trustworthy"])
+        self.assertIn("UNREACHABLE", r["summary"])
+
+    def test_mint_reports_a_redirecting_login_instead_of_minting_a_bogus_token(self):
+        # urlopen would FOLLOW the 302 and mine whatever page it landed on for a token, so a FAILED
+        # login could mint a fake identity and the whole BOLA matrix would run on two fake tenants.
+        class H(_DrainingHandler):
+            def do_POST(self):
+                return self.send_redirect("/dashboard", code=302)
+
+            def do_GET(self):
+                return self.send_body(200, b'{"tokens":{"accessToken":"PUBLIC-ANON"},"user":{}}')
+
+        base, stop = _start_server(H)
+        self.addCleanup(stop)
+        got = dynamic.mint({"target": base, "roles": {"a": {"email": "e", "password": "p"}}}, "a")
+        self.assertIn("error", got)
+        self.assertIsNone(got.get("token"))
+        self.assertIn("302", got["error"])
+
+
+class ScannerSilenceAttributionTests(unittest.TestCase):
+    """A crashed/truncated scanner yields zero findings — which reads identically to 'scanned clean'."""
+
+    def test_unparseable_output_is_reported_not_silently_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "gitleaks.json").write_text('[{"RuleID":"x", TRUNCATED')
+            res = scanners.normalize_findings(
+                [{"key": "gitleaks", "output": str(d / "gitleaks.json"),
+                  "name": "Gitleaks", "category": "secrets"}], d, target=d)
+        self.assertEqual(res["total"], 0)
+        self.assertIn("gitleaks", res["parse_failed"])       # silence is ATTRIBUTED, not assumed clean
+
+    def test_healthy_scanner_reports_no_parse_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "gitleaks.json").write_text("[]")
+            res = scanners.normalize_findings(
+                [{"key": "gitleaks", "output": str(d / "gitleaks.json"),
+                  "name": "Gitleaks", "category": "secrets"}], d, target=d)
+        self.assertEqual(res["parse_failed"], [])
+
+
+class WorkflowSecretDemotionTests(unittest.TestCase):
+    """A live credential in CI config is NOT a documentation placeholder."""
+
+    def test_workflow_and_manifest_secrets_are_not_doc_demoted(self):
+        # a hardcoded token in a GitHub Actions workflow is live in CI — one of the highest-yield
+        # real-world leaks — and it sits under `/.github/`, which the doc-demotion matched.
+        for path in (".github/workflows/deploy.yml", "requirements.txt", "requirements-dev.txt"):
+            self.assertFalse(scanners._is_doc_or_example(path), path)
+
+    def test_genuine_docs_are_still_demoted(self):
+        for path in ("docs/readme.md", "README.md", ".env.example", ".github/ISSUE_TEMPLATE.md"):
+            self.assertTrue(scanners._is_doc_or_example(path), path)
+
+
+class ProbeSafetyAndPrecisionTests(unittest.TestCase):
+    """Release-audit: the authenticated probe must not fire side-effecting endpoints, and a 200
+    soft-deny must not be scored a cross-tenant LEAK."""
+
+    def test_bola_probe_skips_side_effecting_tenant_endpoints(self):
+        # SAFETY: this probe runs AUTHENTICATED, so it is the most likely to actually execute. Every
+        # other probe filtered SIDE_EFFECTING paths; this one didn't — it would GET
+        # /api/groups/{id}/send-invoices twice against the user's environment.
+        eps = dynamic._tenant_only_get_endpoints({"routes": {"endpoints": [
+            {"method": "GET", "path": "/api/groups/{groupId}/send-invoices"},
+            {"method": "GET", "path": "/api/groups/{groupId}/items"}]}}, "groupId")
+        self.assertEqual(eps, ["/api/groups/{groupId}/items"])
+
+    def test_200_soft_deny_is_not_a_cross_tenant_leak(self):
+        # `{"data":null,"error":"forbidden"}` has non-empty structure, so _no_records said "records!"
+        # → LEAK → a CRITICAL BOLA finding plus an is_real=True calibration sample.
+        for body in ('{"data": null, "error": "forbidden"}',
+                     '{"user":null,"message":"not authenticated"}'):
+            self.assertTrue(dynamic._looks_like_denial(body), body)
+
+    def test_real_tenant_data_is_still_a_leak(self):
+        # the soft-deny check must not swallow a genuine leak
+        self.assertFalse(dynamic._looks_like_denial('{"items":[{"id":1,"owner":"tenantA"}]}'))
+
+    def test_unknown_severity_can_trip_the_gate(self):
+        from websec_validator import baseline as _baseline
+        # scanners.SEV_ORDER emits UNKNOWN (an OSV finding with no CVSS); baseline.SEV_RANK lacked it,
+        # so it ranked 0 and could never trip even --fail-on low.
+        self.assertEqual(_baseline.gate_count({"findings": [{"severity": "UNKNOWN"}]}, "low"), 1)
+        self.assertEqual(_baseline.gate_count({"findings": [{"severity": "INFO"}]}, "low"), 0)
+
+    def test_iac_findings_do_not_collapse_across_resources(self):
+        # 12 unencrypted buckets in one main.tf is 12 findings, not 1
+        checkov = [{"check_type": "terraform", "results": {"failed_checks": [
+            {"check_id": "CKV_AWS_18", "file_path": "main.tf", "file_line_range": [10, 12],
+             "check_name": "Ensure bucket has access logging"},
+            {"check_id": "CKV_AWS_18", "file_path": "main.tf", "file_line_range": [80, 82],
+             "check_name": "Ensure bucket has access logging"}]}}]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "checkov.json").write_text(json.dumps(checkov))
+            res = scanners.normalize_findings(
+                [{"key": "checkov", "output": str(d / "checkov.json"),
+                  "name": "Checkov", "category": "iac"}], d, target=d)
+        self.assertEqual(res["total"], 2)
+
+
+class ProductionSafetyGateTests(unittest.TestCase):
+    """is_localhost is the ONLY gate stopping unauthenticated POST/PUT/PATCH/DELETE at production."""
+
+    def test_localhost_forms_are_accepted(self):
+        for t in ("http://localhost:3000", "http://127.0.0.1", "http://127.0.0.1:8080",
+                  "http://[::1]:3000", "http://0.0.0.0:5000", "https://localhost"):
+            self.assertTrue(dynamic.is_localhost(t), t)
+
+    def test_remote_and_lookalike_hosts_are_refused(self):
+        # each of these has fooled a naive substring check in some tool's history
+        for t in ("https://api.prod.example.com", "http://127.0.0.1.evil.com",
+                  "http://localhost.attacker.net", "http://localhost@evil.com/",
+                  "https://evil.com/?x=localhost", "localhost:3000"):   # no scheme → hostname None
+            self.assertFalse(dynamic.is_localhost(t), t)
+
+    def test_side_effecting_paths_are_recognised(self):
+        for p in ("/api/cron/tick", "/api/reports/generate", "/api/users/send",
+                  "/api/invoices/send-invoices", "/api/jobs/run"):
+            self.assertTrue(dynamic.SIDE_EFFECTING.search(p), p)
+
+    def test_side_effecting_does_not_over_match_ordinary_routes(self):
+        # over-matching silently REMOVES endpoints from every probe — a coverage hole, not a safety win
+        for p in ("/api/users", "/api/generated-content", "/api/scraper-config",
+                  "/api/sender-profiles", "/api/runners"):
+            self.assertIsNone(dynamic.SIDE_EFFECTING.search(p), p)
+
+
+class ScannerArgvSafetyTests(unittest.TestCase):
+    """The opt-in gate is tested elsewhere; this asserts the COMMANDS themselves stay offline."""
+
+    def test_no_default_scanner_argv_enables_network_or_verification(self):
+        banned = ("--verify", "--online", "--remote", "--upload", "--api-key", "--token")
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for s in scanners.REGISTRY:
+                if s.argv is None or s.key in scanners._OPT_IN_SCANNERS:
+                    continue
+                argv = [str(a) for a in s.argv(d, d / f"{s.key}.json")]
+                for flag in banned:
+                    self.assertFalse(any(a.startswith(flag) for a in argv),
+                                     f"{s.key} argv would egress: {argv}")
+
+    def test_trufflehog_argv_exists_but_is_gated(self):
+        # its argv legitimately performs verification — the protection is that it only runs opt-in
+        self.assertIn("trufflehog", scanners._OPT_IN_SCANNERS)
+        entry = next(s for s in scanners.REGISTRY if s.key == "trufflehog")
+        self.assertIsNotNone(entry.argv)

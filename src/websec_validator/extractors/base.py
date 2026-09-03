@@ -106,10 +106,15 @@ def is_client_file(rel: str, text: str = "") -> bool:
 class RepoContext:
     """Walk the tree once; cache file text; serve cheap queries to every extractor."""
 
-    def __init__(self, root: Path, excludes: list | None = None):
+    def __init__(self, root: Path, excludes: list | None = None, include_fixtures: bool = False):
         self.root = root
         self.excludes = [e for e in (excludes or []) if e]   # user --exclude paths/globs
+        # --include-fixtures: treat test/example/fixture code as first-class product code
+        # (disables the fixture-scoping splits in routes/tenant/stack). Default False — a
+        # repo's fixture corpus is not its attack surface (DocGuard field report F1).
+        self.include_fixtures = bool(include_fixtures)
         self._text: dict[Path, str] = {}
+        self.oversized: list = []      # files skipped by the MAX_BYTES cap — disclosed, not silent
         self.code_files: list[Path] = []
         self.stack: dict = {}          # filled by StackExtractor, read by the rest
         self._walk()
@@ -144,7 +149,15 @@ class RepoContext:
     def text(self, p: Path) -> str:
         if p not in self._text:
             try:
-                self._text[p] = "" if p.stat().st_size > MAX_BYTES else p.read_text(errors="ignore")
+                if p.stat().st_size > MAX_BYTES:
+                    # Every extractor then sees an EMPTY file: no routes, no guards, no sinks, no
+                    # secrets. MAX_FILES truncation is disclosed end-to-end (ctx.truncated →
+                    # files_truncated → CLI + briefing); this cap had no equivalent, so a large
+                    # generated route table or schema silently contributed nothing. Record it.
+                    self.oversized.append(self.rel(p))
+                    self._text[p] = ""
+                else:
+                    self._text[p] = p.read_text(errors="ignore")
             except Exception:
                 self._text[p] = ""
         return self._text[p]

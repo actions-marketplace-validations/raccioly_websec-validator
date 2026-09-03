@@ -43,7 +43,22 @@ four ways to get there, all ending in the same `AGENT-BRIEFING.md` your agent ac
 | **Tell your agent** (simplest) | — | say the line above |
 | **CLI** (a terminal) | `pipx install websec-validator` | `websec run /path/to/your/app` |
 | **Claude Code plugin** (slash) | `/plugin marketplace add raccioly/websec-validator`  →  `/plugin install websec-validator@websec-plugins` | invoke the **security-pass** skill, or just ask |
+| **Any other agent** (Codex, Cursor, Gemini, Aider) | `pipx install websec-validator` | `websec install <host>` — see below |
 | **Docker** (no install) | `docker build -t websec-validator .` | `docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/scan" websec-validator run /scan --out /scan/websec-out` |
+
+**Teach any agent to use it — `websec install <host>`.** Point websec at whatever coding agent you
+run and it writes the standing instruction (a skill file for Claude/Cursor, an idempotent marked
+block in `AGENTS.md`/`GEMINI.md`/`CONVENTIONS.md` for Codex/Gemini/Aider/generic) so the agent knows
+to run `websec` for a security review instead of improvising:
+
+```bash
+websec install codex          # or: claude · cursor · gemini · aider · generic
+websec install cursor --user  # home-wide, applies to every repo
+websec install status         # show what's installed
+websec install codex --uninstall
+```
+
+It only ever touches its own marked region, so your existing `AGENTS.md` content is preserved.
 
 ➡️ **Want the reasoning behind every check?** Read **[docs/METHODOLOGY.md](docs/METHODOLOGY.md)** — what each test does and why.
 
@@ -60,8 +75,10 @@ _Until the first PyPI release publishes (or for bleeding-edge), install straight
 
 Requires **Python 3.11+** (on stock macOS, `python3` is often 3.9 — use `pipx`, which picks a newer
 interpreter, or install via Homebrew/pyenv). Zero Python runtime dependencies: it shells out to
-scanners (Trivy, Gitleaks, Semgrep/OpenGrep, Checkov, Prowler) and Noir **when present**, reports
-what's missing, and never hard-fails if a tool is absent.
+scanners (Trivy, OSV-Scanner, Gitleaks, Semgrep/OpenGrep, Checkov, Prowler) and Noir **when present**,
+plus **per-language SAST auto-selected by stack** — Bandit (Python), gosec (Go), Brakeman (Rails) —
+each fired only when its language is detected. It reports what's missing and never hard-fails if a tool
+is absent.
 
 ### Or run via Docker (everything bundled, zero install)
 
@@ -81,22 +98,107 @@ artifacts land in `/scan/websec-out`.
 websec run ./my-app                    # ← the one command: recon + stage tailored probes + emit the briefing
 websec ./my-app                        # same thing — a bare path defaults to `run`
 websec run ./my-app --scan             # …and also execute the available static scanners
+websec run ./my-app --scan --sbom      # …and emit a CycloneDX SBOM (sbom.cdx.json) for CI/compliance
 websec run ./my-app --format sarif     # SARIF 2.1.0 to stdout (for piping into CI); also always written to the run dir
 websec run ./my-app --fail-on high     # exit 1 if any HIGH+ finding remains (a CI gate)
+websec run ./my-app --diff main        # PR mode: scope to changed files + exact hunk line ranges
+websec run ./my-app --scan --verify-secrets   # opt in to TruffleHog LIVE secret verification (egress!)
 websec doctor ./my-app                 # (optional) which scanners are installed?
+websec emit-context ./my-app           # print recon as a Claude Code SessionStart context envelope
 websec mcp                             # run as an MCP server over stdio (typed recon tools for any MCP client)
 ```
 
 Then point your agent at the output: **"Read `websec-out/AGENT-BRIEFING.md` and follow it."**
 
+### Prime *any* agent before it writes a line — the deterministic pre-brief layer
+
+Other AI security tools make the LLM do the review from scratch (nondeterministic, per-run cost, PR-locked). websec runs **first**, deterministically, and hands the agent a scoped attack-surface map — so it can sit *underneath* an LLM reviewer and make it sharper, cheaper, and lower-FP. `websec emit-context` prints a compact `## SECURITY CONTEXT` block wrapped in Claude Code's `SessionStart` `additionalContext` envelope. Wire it into `.claude/settings.json` so every session starts pre-scoped:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "websec emit-context \"$CLAUDE_PROJECT_DIR\"" } ] }
+    ]
+  }
+}
+```
+
+Now the agent knows your routes, auth model, tenant boundary, unguarded write endpoints, and dangerous sinks *before its first turn* — no LLM, same output every run. (`--markdown` prints the raw block for other harnesses.)
+
 > That's the whole user surface: **`run`** (plus the optional, advanced **`dynamic`** live-probing step below). `recon`/`proof`/`calibrate` exist for developing the tool itself and are hidden from `--help` — you never need them.
+
+## Scoping & suppression — keep the signal about *your* code
+
+Most real repos vendor an input corpus: `tests/`, `examples/`, `fixtures/` — sometimes whole demo apps with planted fake credentials. Those are **not your product's attack surface**, and websec scopes them out of the way by default without hiding anything a real leak would need:
+
+- **Fixture/example code is auto-scoped.** Test/example/fixture routes are split out of the attack surface (kept in `FACTS.json` under `fixture_endpoints`, counted in the console, not probed). Secrets found in fixture files are **demoted to LOW and annotated** — never dropped, because a real key pasted into a test is still a committed leak. Fixture package manifests don't drive framework detection (so a CLI that vendors an Express demo isn't misread as an Express app). Pass **`--include-fixtures`** to treat all of it as product code.
+- **`--exclude '<glob>'`** (repeatable) drops a path from **both** recon and the static scanners (gitleaks/trivy/semgrep/checkov/osv-scanner). e.g. `websec run . --exclude 'tests/**' --exclude 'examples/**'`.
+
+> **Two SCA engines cross-check each other.** With `--scan`, both **Trivy** and **OSV-Scanner** run: the same CVE from both collapses to one row tagged `tools: [trivy, osv-scanner]` (agreement → higher confidence), while OSV's broader lockfile coverage catches CVEs Trivy misses. Every CVE then flows through the reachability + EPSS/KEV enrichment above.
+- **`.websec-ignore`** (repo root) — a committed, gitignore-style config for persistent scoping, so you don't re-type flags every run or in CI. Two kinds of line:
+
+  ```
+  # 1. path globs / category — DROP the finding entirely (it isn't your product)
+  tests/
+  examples/**
+  category:supply-chain
+
+  # 2. fingerprint acknowledgement — KEEP the finding, shown but NOT gating.
+  #    A reason is REQUIRED (a bare fingerprint line is ignored). The fingerprint
+  #    is the stable id from findings-ledger.json.
+  fingerprint:b9c7f23e49bdab85  # confirmed FP: this is the scanner's own detection pattern
+  ```
+
+  Path/category lines remove noise that isn't your code. **Fingerprint acks** are the clean home for "this specific finding is a confirmed false positive" — the finding stays in the report (section *1a. Acknowledged*) and in SARIF (as a suppressed result, so GitHub keeps it visible + attributable), but it's excluded from the gating total and won't trip `--fail-on`. Every suppression stays auditable; nothing disappears silently.
+
+When most of a run's findings land in test/example code and there's no `.websec-ignore` yet, websec prints a one-line pointer to this section — it never edits your repo for you.
+
+## Prioritization — reachable × exploitable (no cloud, no LLM)
+
+A dependency CVE list is noise until you know *which ones matter*. With `--scan`, websec enriches every
+dependency vulnerability along two deterministic, offline axes — the same "reachable AND exploitable"
+signal commercial tools sell, minus the cloud:
+
+- **Reachability** — is the vulnerable package actually **imported** in your first-party source, or just
+  sitting in the lockfile? websec greps the real `import`/`require`/`from` sites and tags each CVE
+  `imported` vs **`declared-only` (likely unreachable — verify)**. Declared-only vulns are the industry's
+  #1 noise class (Snyk/Endor/Semgrep all converge here). Name-based and honest — a full call graph is out
+  of model; unparsed ecosystems (Go, Rust…) are tagged `n/a` rather than guessed.
+- **Exploitability** — each CVE is joined against a **local cache** of [FIRST.org EPSS](https://www.first.org/epss/)
+  (exploit-probability) + [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)
+  (known-exploited-in-the-wild). A `⚠ CISA KEV` or `EPSS 90%` beats a raw CVSS score every time.
+  Refresh the cache with `bash scripts/refresh-epss-kev.sh` (the *only* network step — the scan itself
+  stays offline; no cache → the feature skips cleanly with a one-line hint).
+
+Both are **strictly additive**: they annotate and re-rank, but never change a finding's severity, drop
+one, or add one — so they can only sharpen triage, never reintroduce a false positive.
+
+## Aim the pentest instead of competing with it
+
+Dynamic scanners re-discover at runtime, expensively, much of what is already visible in the source.
+websec knows it statically, so it aims them:
+
+- **§4b — what a DAST *will* report, before you run one.** Each static finding is mapped to the concrete
+  scanner signature it produces (`missing-csp` → ZAP 10038/10055, `sqli` → ZAP 40018 / sqlmap, `ssrf` →
+  Nuclei OAST…) with the source location that causes it. Fix those and the scan comes back clean on them
+  — the run becomes *confirmation*, not discovery.
+- **§4b also lists the blind spots.** BOLA, missing-auth, mass-assignment, RLS gaps, JWT alg-confusion,
+  committed secrets, supply-chain — with *why* no scanner finds them. A clean scan is not "safe", and
+  saying so is the point.
+- **§5b — a phased, pre-aimed runbook.** Phase 1 safe recon → Phase 2 authz (two identities, the
+  scanner-blind class) → Phase 3 injection, fired only at sink-backed endpoints and gated behind an
+  explicit authorization warning. Every item names a real target and a confirm/disconfirm oracle.
+- **Close the loop:** `websec calibrate --ingest-dast zap.json --ledger findings-ledger.json` feeds a real
+  scan back — confirming or refuting each prediction — so `P(real)` personalizes to your app over time.
+  Blind-spot classes are never scored: a scanner's silence there means nothing.
 
 ## What it extracts (22 deterministic extractors, no LLM)
 
 | | Dimension | Notable output |
 |---|---|---|
 | stack | languages, frameworks, datastores | monorepo-aware (aggregates every manifest) |
-| routes | every endpoint via **OWASP Noir** (+ Supabase-edge, **AWS SAM / Function-URL**) | method · path · typed params · code path · **AuthType:NONE public endpoints** |
+| routes | every endpoint via **OWASP Noir** (+ Supabase-edge, **AWS SAM / Function-URL**, **raw `http.createServer`/`Bun.serve`/py `http.server`**) | method · path · typed params · code path · **AuthType:NONE public endpoints**; **fixture/example routes split out of the attack surface** |
 | auth | scheme + login surface + **insecure-default signing secrets** + **broken-auth backdoors** | multi-scheme; flags a hard-coded `JWT_SECRET \|\| 'dev-secret'` fallback (forgeable JWT), a **`dev-`token / accept-any-password backdoor** (total bypass, CRITICAL), and a **fail-open** `if(env.SECRET)` signature check |
 | **authz** | access-control map | guard coverage (incl. **router-mount auth**) + **write endpoints with no visible guard** + roles |
 | **authz_dataflow** | authz *correctness* (does the guard trust the right thing?) | **unsigned-cookie authorization** · **claim-keyed authz** (user-influenceable JWT claim) · **transaction-local RLS context** (resets before the query) |
@@ -114,7 +216,7 @@ Then point your agent at the output: **"Read `websec-out/AGENT-BRIEFING.md` and 
 | integrations | third-party + webhooks **+ outbound-action endpoints** | unsigned webhooks **+ email/SMS/push handlers with no auth or IP-only rate-limit + redundant secret-fetch** |
 | **llm_security** | LLM / AI-agent surface (**OWASP LLM Top 10**) | indirect **prompt injection** (untrusted RAG/tool content → prompt) · **insecure output handling** (model text → tool dispatch) · **excessive agency** · **unbounded generation** (no maxTokens/timeout) · **guardrail fail-open** |
 | **crypto_usage** | crypto-API correctness | **weak password hash** (fast/unsalted SHA-256/MD5) · `jwtVerify` without an `algorithms` allowlist · **predictable principal** (id = hash of email) · non-constant-time secret compare |
-| **agent_config** | the repo's OWN agent/MCP wiring (**OWASP Agentic Top 10**) | reads `.claude/settings.json` · `.mcp.json` · cursor/copilot rules as untrusted data (never executed): **invisible/bidi Unicode** rules-backdoor · **fetch-and-execute hook** (CVE-2025-59536) · **blanket MCP auto-approve** · **`*_BASE_URL` override** (key-exfil) · **unpinned MCP server** |
+| **agent_config** | the repo's OWN agent/MCP wiring (**OWASP Agentic Top 10**) | reads `.claude/settings.json` · `.mcp.json` · cursor/copilot rules as untrusted data (never executed): **invisible/bidi Unicode** rules-backdoor · **fetch-and-execute hook** (CVE-2025-59536) · **blanket MCP auto-approve** · **`*_BASE_URL` override** (key-exfil) · **unpinned MCP server** · **committed secret in an MCP `env`/`headers` block** (value-shape, `${VAR}`-safe) |
 | **dependencies** | offline supply-chain hygiene (AI slopsquat class) | **malicious install/lifecycle script** (fetch-and-exec `postinstall`) · **lockfile drift** (manifest dep absent from the lockfile) · unpinned + dependency-confusion names (advisory-only) · registry/typosquat resolution behind opt-in `--network` |
 
 Plus **derived targeting** — IDOR / SSRF / open-redirect / upload / write / auth-endpoint
@@ -130,6 +232,9 @@ candidates — so probes get pointed at the *exact* endpoints, not fired blindly
 | `findings-ledger.json` / `REPORT.md` | The traceable ledger: each finding with an evidence chain, CWE/ASVS/OWASP-API citation, remediation, and a **calibrated `P(real)`** (measured real-vuln rate + 95% CI + sample size). |
 | `results.sarif` | **SARIF 2.1.0** — always written. Drop it into **GitHub Code Scanning** (inline PR-diff annotations + the Security tab), GitLab, Azure DevOps, VS Code's SARIF viewer, DefectDojo. |
 | `findings.envelope.json` | A **versioned, self-describing** JSON envelope (`schema_version`) around the ledger — for non-GitHub CI / dashboards that shouldn't reverse-engineer the internal shape. |
+| `sbom.cdx.json` | A **CycloneDX SBOM** (with `--sbom`; `--sbom spdx` for SPDX) — the dependency inventory for SLSA / EO 14028 supply-chain gates, and the substrate a downstream scanner can rescan without re-walking the tree. |
+| `attack-surface.json` | The ranked per-endpoint planning table (routes × auth × sinks × risk + the reasons) — briefing §3a. |
+| `diff-scope.json` | With `--diff`: changed files + exact added/modified line ranges, so any reviewer can validate a finding sits on a changed line. |
 | `probes/` | The probe scripts selected + staged for *this* app (BOLA, JWT, SSRF, mass-assignment…). |
 
 ## The flow
@@ -184,6 +289,20 @@ jobs:
           # baseline: .websec/baseline-ledger.json   # optional: gate only on NEW findings
 ```
 
+**Local guardrail — `websec hooks`.** Same baseline-diff, run from git instead of CI, so a new lead is
+caught before it ever reaches a PR:
+
+```bash
+websec hooks install              # advisory post-commit: prints "baseline: N new" after each commit (~1s, never blocks)
+websec hooks install --pre-push   # blocking gate: fails `git push` on a NEW finding at/above $WEBSEC_HOOK_FAIL_ON (default high)
+websec hooks status               # show what's installed
+websec hooks uninstall
+```
+
+The hook appends to (and cleanly removes from) any existing hook, pins its interpreter so it works
+under pipx/uv isolation, and honors `WEBSEC_SKIP_HOOK=1` for a one-off override. `WEBSEC_HOOK_SCAN=1`
+runs the full static scanners in the hook (slower); the default is fast recon-only.
+
 **MCP server (any agent, not just Claude Code).** `websec mcp` speaks the Model Context Protocol over
 stdio, exposing typed tools — `websec_recon`, `websec_findings`, `websec_sarif`, `websec_briefing` — so
 Cursor / Cline / Windsurf / Zed can call recon directly instead of shelling out and parsing stdout.
@@ -192,6 +311,26 @@ Register it in your MCP client:
 ```json
 { "mcpServers": { "websec": { "command": "websec", "args": ["mcp"] } } }
 ```
+
+Or serve it over **HTTP** so a whole team points one URL at the recon tools (stdlib only — no extra
+dependency): `websec mcp --http` (binds `127.0.0.1:8733`; `GET /health` for a load balancer, `POST`
+JSON-RPC for calls). It reads local paths and runs recon on them, so it binds to localhost by
+default — only expose it (`--host 0.0.0.0`) on a trusted network.
+
+**Blast-radius from a knowledge graph (opt-in, zero-dep).** If your repo has a
+[`graphify`](https://github.com/Graphify-Labs/graphify) graph at `graphify-out/graph.json` (or you
+pass `--graph <file>`), websec tags each finding with how much of the app **transitively depends on**
+the vulnerable code — so a SQLi in a leaf handler and the same SQLi in a helper imported by 40
+modules stop looking equally urgent:
+
+```bash
+websec run . --scan     # auto-detects graphify-out/graph.json if present
+```
+
+Each mapped finding gains a `graph` block (`blast_radius`, a `dependents` sample, `community`) in
+`findings-ledger.json`, and the ledger a `graph_enrichment` summary. It reads the graph as plain
+JSON — it never imports tree-sitter, so websec stays **stdlib-only, zero runtime deps** — and a
+missing, malformed, or oversized graph is silently skipped, never failing the run.
 
 **Versioned contract.** `FACTS.json`, `findings-ledger.json`, and `findings.envelope.json` all carry a
 `schema_version`; the JSON Schemas ship in the package (`schemas/facts.schema.json`,
@@ -202,7 +341,8 @@ Register it in your MCP client:
 `websec proof` clones a vuln-app corpus (VAmPI, NodeGoat, DVGA) and scores whether recon surfaces
 each app's documented attack surface — a deterministic, CI-trackable proxy (currently **10/10**).
 The real kill-criterion (does the briefing lift an agent's bug-finding vs a generic prompt?) is the
-manual A/B in [`corpus/PROOF-PROTOCOL.md`](corpus/PROOF-PROTOCOL.md).
+manual A/B in [`corpus/PROOF-PROTOCOL.md`](corpus/PROOF-PROTOCOL.md). Full methodology, calibrated
+precision numbers, and the competitor-comparison protocol: [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Calibrated confidence
 

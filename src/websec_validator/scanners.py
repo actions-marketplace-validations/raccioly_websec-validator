@@ -13,6 +13,7 @@ here — that is the dynamic phase, which v1 leaves to the agent + human.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -21,7 +22,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .extractors.base import SKIP_DIRS, path_in_skip_dir
+from . import enrichment
+from .extractors.base import SKIP_DIRS, is_test_file, path_in_skip_dir
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,10 @@ class Scanner:
 # flag). Was previously a hand-maintained subset that omitted .claude / .worktrees / .wolf.
 EXCLUDE_DIRS = tuple(sorted(SKIP_DIRS))
 
+# Scanners that must NEVER run implicitly, even when installed — each departs from websec's
+# offline/read-only posture in a way the user has to consent to per run.
+_OPT_IN_SCANNERS = {"trufflehog"}
+
 
 def _in_skip_dir(path: str, root=None) -> bool:
     """True if `path` is under a SKIP_DIR, measured RELATIVE to the scan `root` when given.
@@ -56,6 +62,36 @@ def _in_skip_dir(path: str, root=None) -> bool:
     return path_in_skip_dir(path, root)
 
 
+def _rel_to(path: str, root=None) -> str:
+    """Scanner paths normalized ROOT-RELATIVE (trivy/semgrep emit absolute). Empty string when
+    an absolute path can't be made relative — callers treat that as 'no match' (fail open)."""
+    p = (path or "").replace("\\", "/")
+    if not p:
+        return ""
+    if root is not None and Path(p).is_absolute():
+        try:
+            return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
+        except (ValueError, OSError):
+            return ""
+    return p
+
+
+def _matches_excludes(path: str, excludes, root=None) -> bool:
+    """True if `path` matches a user --exclude path/glob, measured RELATIVE to the scan root.
+
+    Same match semantics as RepoContext._excluded (substring OR fnmatch) so recon and the
+    scanner post-filter agree on what an exclude means. Gitleaks and checkov have no usable
+    path-exclude argv flag, so this post-filter — not the best-effort per-scanner flags —
+    is what makes the `--exclude` help-text contract ("recon + scanners") hold for every
+    scanner. Fail OPEN (keep the finding) when an absolute path can't be made root-relative."""
+    if not excludes:
+        return False
+    p = _rel_to(path, root)
+    if not p:
+        return False
+    return any(ex in p or fnmatch.fnmatch(p, ex) for ex in excludes if ex)
+
+
 def _trivy(target: Path, out: Path, excludes=()) -> list:
     # SCA + secrets + IaC misconfig in one pass; pinned by the user's install.
     cmd = ["trivy", "fs", "--scanners", "vuln,secret,misconfig", "--format", "json", "--output", str(out)]
@@ -64,9 +100,53 @@ def _trivy(target: Path, out: Path, excludes=()) -> list:
     return cmd + [str(target)]
 
 
+def _annotate_history_only_secrets(raw: list, target: Path | None) -> int:
+    """Flag secrets that exist ONLY in git history — the file is gone from the working tree.
+
+    `gitleaks detect` scans the commit graph across ALL refs (verified: a secret committed on a side
+    branch is found from another branch, with the file absent from HEAD and the tree). So a hit whose
+    file no longer exists is a HISTORY leak: someone already "fixed" it by deleting the file, which
+    does NOT un-leak anything — the blob is still fetchable by anyone with the repo. The only real
+    remediation is rotating the credential at the provider. Say so explicitly, because "I deleted it"
+    is the single most common false sense of safety with committed secrets."""
+    if not target:
+        return 0
+    n = 0
+    for f in raw:
+        if f.get("tool") != "gitleaks" or f.get("category") != "secret":
+            continue
+        rel = _rel_to(f.get("file", ""), target)
+        if not rel:
+            continue
+        try:
+            exists = (Path(target) / rel).exists()
+        except OSError:
+            continue
+        # guard on the FIELD, not a title substring: several provider notes already mention the word
+        # "history" ("…does NOT scrub pushed history"), which silently suppressed this annotation.
+        if not exists and not f.get("history_only"):
+            f["history_only"] = True
+            f["title"] += (" [HISTORY-ONLY: the file is already gone from the working tree — someone "
+                           "likely 'fixed' this by deleting it. The blob is still reachable in the "
+                           "repo, so it is NOT fixed until the credential is rotated.]")
+            n += 1
+    return n
+
+
 def _gitleaks(target: Path, out: Path, excludes=()) -> list:
     return ["gitleaks", "detect", "--source", str(target), "--no-banner",
             "--report-format", "json", "--report-path", str(out)]
+
+
+def _trufflehog(target: Path, out: Path, excludes=()) -> list:
+    """TruffleHog with LIVE VERIFICATION — the only scanner here that answers "is this key actually
+    live?" by calling the provider's API (AWS GetCallerIdentity, GitHub /user, …).
+
+    GATED behind `--verify-secrets` because that is a genuine departure from websec's posture: it
+    sends the discovered credential to a THIRD PARTY. Everything else in this tool is offline and
+    read-only. Off by default, never implicit — the user opts in per run."""
+    return ["trufflehog", "filesystem", str(target), "--json", "--no-update",
+            "--results=verified,unknown"]
 
 
 def _bundled_rules_dir():
@@ -97,6 +177,33 @@ def _checkov(target: Path, out: Path, excludes=()) -> list:
             "--output-file-path", str(out.parent)]
 
 
+def _osv(target: Path, out: Path, excludes=()) -> list:
+    # OSV-Scanner (Google) — SCA against the OSV.dev advisory DB, with the strongest lockfile
+    # ecosystem coverage of any OSS SCA tool. Runs ALONGSIDE Trivy: same-CVE findings collapse via
+    # the shared `cve|pkg|CVE` fingerprint (→ tools:[trivy,osv-scanner]), while OSV catches lockfile
+    # formats Trivy misses. Like Trivy's DB, it consults an advisory source about YOUR deps — not the
+    # target app. Exit 1 = "vulns found" (not an error); the run loop writes output regardless.
+    return ["osv-scanner", "scan", "--format", "json", "--output", str(out), str(target)]
+
+
+def _gosec(target: Path, out: Path, excludes=()) -> list:
+    # Go SAST (securego/gosec) — hardcoded creds, SQLi, weak crypto, path traversal, unsafe TLS:
+    # framework-aware Go patterns Semgrep's community rules cover only shallowly. `-no-fail` so a
+    # finding isn't a non-zero exit; `<target>/...` recurses the module. Only runs for Go repos.
+    cmd = ["gosec", "-fmt", "json", "-out", str(out), "-quiet", "-no-fail"]
+    for d in list(EXCLUDE_DIRS) + list(excludes):
+        cmd += ["-exclude-dir", d]
+    return cmd + [f"{target}/..."]
+
+
+def _brakeman(target: Path, out: Path, excludes=()) -> list:
+    # Rails SAST (presidentbeef/brakeman) — deeply Rails-aware (knows ActiveRecord queries are
+    # parameterized, so far fewer FPs than generic SAST on Rails). Native JSON; `--no-exit-on-*` so
+    # findings don't fail the process. Only runs for Ruby repos with a Rails layout.
+    return ["brakeman", "-f", "json", "-o", str(out), "-q",
+            "--no-exit-on-warn", "--no-exit-on-error", str(target)]
+
+
 REGISTRY: tuple = (
     Scanner("trivy", "Trivy", "sca", "trivy",
             install="brew install trivy  # pin by digest in CI", argv=_trivy),
@@ -108,8 +215,16 @@ REGISTRY: tuple = (
             install="pipx install checkov", argv=_checkov),
     Scanner("bandit", "Bandit", "sast", "bandit", languages=("python",),
             install="pipx install bandit"),
+    Scanner("gosec", "gosec", "sast", "gosec", languages=("go",),
+            install="brew install gosec  # Go SAST", argv=_gosec),
+    Scanner("brakeman", "Brakeman", "sast", "brakeman", languages=("ruby",),
+            install="gem install brakeman  # Rails SAST", argv=_brakeman),
     Scanner("osv-scanner", "OSV-Scanner", "sca", "osv-scanner",
-            install="brew install osv-scanner"),
+            install="brew install osv-scanner", argv=_osv),
+    # OPT-IN ONLY (--verify-secrets): verification calls third-party APIs with the found credential.
+    # run_available() skips this unless explicitly enabled, even when the binary is installed.
+    Scanner("trufflehog", "TruffleHog (live verification)", "secrets", "trufflehog",
+            install="brew install trufflehog  # opt-in: websec run … --verify-secrets", argv=_trufflehog),
     Scanner("prowler", "Prowler", "cloud", "prowler",
             install="pipx install prowler  # needs AWS creds"),
 )
@@ -135,7 +250,8 @@ def detect(stack_languages: list | None = None) -> dict:
 
 
 def run_available(target: Path, outdir: Path, stack_languages: list | None = None,
-                  timeout: int = 600, excludes: list | None = None, only: list | None = None) -> list:
+                  timeout: int = 600, excludes: list | None = None, only: list | None = None,
+                  verify_secrets: bool = False) -> list:
     """Execute every available, runnable static scanner. Returns per-scanner status.
 
     `excludes`: extra paths/dirs to skip (--exclude). `only`: run just these scanner keys.
@@ -155,6 +271,10 @@ def run_available(target: Path, outdir: Path, stack_languages: list | None = Non
             continue
         if s.languages and not (set(s.languages) & langs):
             continue
+        # OPT-IN scanners stay off unless explicitly enabled — trufflehog's verification egresses the
+        # discovered credential to a third party, which must never happen implicitly.
+        if s.key in _OPT_IN_SCANNERS and not (verify_secrets and s.key == "trufflehog"):
+            continue
         if not shutil.which(s.binary):
             continue
         out_file = scan_dir / f"{s.key}.json"
@@ -164,6 +284,10 @@ def run_available(target: Path, outdir: Path, stack_languages: list | None = Non
             # Checkov ignores the filename and writes `results_json.json` into the dir passed to
             # `--output-file-path` — so the recorded <key>.json never existed and 100% of its findings
             # were silently dropped. Normalize the produced file to the expected path.
+            # trufflehog streams JSON-lines to STDOUT and writes no report file — persist it so the
+            # normal parse path works (same shape of special-case as checkov's renamed output).
+            if s.key == "trufflehog" and not out_file.exists():
+                out_file.write_text(proc.stdout or "")
             if s.key == "checkov" and not out_file.exists():
                 produced = scan_dir / "results_json.json"
                 if produced.exists():
@@ -178,10 +302,50 @@ def run_available(target: Path, outdir: Path, stack_languages: list | None = Non
     return results
 
 
+_SBOM_FORMATS = {"cyclonedx": ("cyclonedx", "sbom.cdx.json"), "spdx": ("spdx-json", "sbom.spdx.json")}
+
+
+def write_sbom(target: Path, outdir: Path, fmt: str = "cyclonedx",
+               excludes: list | None = None, timeout: int = 300) -> dict:
+    """Emit a Software Bill of Materials via Trivy (offline, deterministic, read-only).
+
+    CycloneDX/SPDX SBOM is table-stakes for CI/compliance (SLSA, EO 14028) and the substrate a
+    downstream scanner can rescan without re-walking the tree. Trivy is already the SCA scanner, so
+    this is one more invocation of a tool we already require — no new dependency. Returns a status
+    dict; never raises (a missing trivy just yields {'available': False})."""
+    tfmt, fname = _SBOM_FORMATS.get(fmt, _SBOM_FORMATS["cyclonedx"])
+    if not shutil.which("trivy"):
+        return {"available": False, "reason": "trivy not on PATH (brew install trivy)"}
+    out_file = outdir / fname
+    cmd = ["trivy", "fs", "--format", tfmt, "--output", str(out_file)]
+    for d in list(EXCLUDE_DIRS) + list(excludes or []):
+        cmd += ["--skip-dirs", d]
+    cmd.append(str(target))
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if out_file.exists() and out_file.stat().st_size > 0:
+            comps = 0
+            try:
+                data = json.loads(out_file.read_text())
+                comps = len(data.get("components") or data.get("packages") or [])
+            except Exception:
+                pass
+            return {"available": True, "format": fmt, "path": fname, "components": comps}
+        return {"available": False, "reason": f"trivy exit {proc.returncode}: {(proc.stderr or '')[:120]}"}
+    except subprocess.TimeoutExpired:
+        return {"available": False, "reason": "trivy SBOM timed out"}
+    except Exception as e:
+        return {"available": False, "reason": f"{type(e).__name__}: {e}"}
+
+
 def _count_findings(key: str, out_file: Path) -> int:
     """Best-effort finding count from a scanner's native JSON (for the summary)."""
     if not out_file.exists():
         return 0
+    # trufflehog emits JSON-LINES, not a JSON document — count before the whole-file parse below,
+    # which would raise and silently report 0.
+    if key == "trufflehog":
+        return sum(1 for ln in out_file.read_text().splitlines() if ln.strip().startswith("{"))
     try:
         data = json.loads(out_file.read_text())
     except Exception:
@@ -198,6 +362,13 @@ def _count_findings(key: str, out_file: Path) -> int:
     if key == "checkov":
         return sum(len((b.get("results") or {}).get("failed_checks", []) or [])
                    for b in (data if isinstance(data, list) else [data]) if isinstance(b, dict))
+    if key == "osv-scanner":
+        return sum(len(p.get("groups", []) or [])
+                   for r in (data.get("results") or []) for p in (r.get("packages") or []))
+    if key == "gosec":
+        return len(data.get("Issues", []) or [])
+    if key == "brakeman":
+        return len(data.get("warnings", []) or [])
     return 0
 
 
@@ -285,13 +456,21 @@ def _generic_secret(rule: str) -> bool:
 # README + docs/*.md (bug below).
 _DOC_EXT = (".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc")
 _DOC_DIR_MARKERS = ("/docs/", "/doc/", "/examples/", "/example/", "/samples/", "/sample/", "/.github/")
+# …but NOT these: a hardcoded token in a GitHub Actions workflow is live in CI (one of the highest-
+# yield real-world leaks), and a dependency manifest can carry an index URL with embedded credentials.
+# Both live under paths the doc-demotion would otherwise silently tier down to LOW "placeholder".
+_NEVER_DOC = ("/.github/workflows/", "/requirements", "/pipfile", "/poetry.lock")
 _DOC_NAME_PREFIX = ("readme", "changelog", "contributing", "license", "authors", "history", "notice")
 _EXAMPLE_SUFFIX = (".example", ".sample", ".dist", ".template", ".tmpl")
 _DOC_NOTE = "in a documentation/example file — almost always a placeholder, verify before treating as real"
 
 
 def _is_doc_or_example(path: str) -> bool:
-    p = (path or "").replace("\\", "/").lower()
+    # "/" prefix so ROOT-LEVEL dirs match the /marker/ patterns too — `examples/app.js`
+    # previously slipped past `/examples/` and kept HIGH (DocGuard field report F1).
+    p = "/" + (path or "").replace("\\", "/").lower().lstrip("/")
+    if any(m in p for m in _NEVER_DOC):
+        return False
     base = p.rsplit("/", 1)[-1]
     return (p.endswith(_DOC_EXT)
             or any(m in p for m in _DOC_DIR_MARKERS)
@@ -303,9 +482,15 @@ def _norm_trivy(data: dict) -> list:
     out = []
     for res in (data.get("Results") or []):
         tgt = res.get("Target", "")
+        eco = (res.get("Type") or "").lower()   # npm | pip | gomod | cargo | ... — drives reachability
         for v in (res.get("Vulnerabilities") or []):
             out.append({"tool": "trivy", "category": "sca", "severity": _sev(v.get("Severity")),
                         "key": v.get("VulnerabilityID", ""), "file": tgt, "line": 0,
+                        # clean structured fields so the reachability + EPSS/KEV enrichers don't have to
+                        # re-parse the title (which stays human-readable for the ledger/briefing).
+                        "pkg": v.get("PkgName", ""), "cve": v.get("VulnerabilityID", ""),
+                        "installed": v.get("InstalledVersion", ""), "fixed": v.get("FixedVersion", ""),
+                        "ecosystem": eco,
                         "title": f"{v.get('PkgName')} {v.get('InstalledVersion')} → {v.get('FixedVersion', '(no fix)')}",
                         "fingerprint": f"cve|{v.get('PkgName')}|{v.get('VulnerabilityID')}"})
         for s in (res.get("Secrets") or []):
@@ -328,6 +513,75 @@ def _norm_trivy(data: dict) -> list:
             out.append({"tool": "trivy", "category": "iac", "severity": _sev(m.get("Severity")),
                         "key": m.get("ID", ""), "file": tgt, "line": 0, "title": (m.get("Title") or "")[:90],
                         "fingerprint": f"iac|{tgt}|{m.get('ID')}"})
+    return out
+
+
+# OSV ecosystem label → the `ecosystem` token the reachability enricher understands.
+_OSV_ECO = {"pypi": "pip", "npm": "npm", "go": "gomod", "crates.io": "cargo",
+            "rubygems": "gem", "packagist": "composer", "maven": "maven", "nuget": "nuget"}
+
+
+def _cvss_band(score) -> str:
+    """CVSS base score → severity band (osv-scanner reports groups[].max_severity as a number)."""
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return "MEDIUM"           # no score → don't over- or under-claim; MEDIUM like _sev's default
+    return ("CRITICAL" if s >= 9.0 else "HIGH" if s >= 7.0
+            else "MEDIUM" if s >= 4.0 else "LOW" if s > 0 else "UNKNOWN")
+
+
+def _norm_osv(data: dict) -> list:
+    """OSV-Scanner JSON → SCA findings. One finding per vuln GROUP (a group aliases the OSV/GHSA/CVE
+    ids of the same underlying vuln). Fingerprint mirrors Trivy's `cve|pkg|CVE` so the same CVE from
+    both engines collapses to one row with tools:[trivy,osv-scanner]; OSV-only lockfile hits survive."""
+    out = []
+    for r in (data.get("results") or []):
+        for p in (r.get("packages") or []):
+            pkgobj = p.get("package", {}) or {}
+            name = pkgobj.get("name", "")
+            version = pkgobj.get("version", "")
+            eco = _OSV_ECO.get(str(pkgobj.get("ecosystem", "")).lower(), "")
+            # map each vuln id → its human summary for a readable title (best-effort)
+            for g in (p.get("groups") or []):
+                ids = g.get("ids", []) or []
+                aliases = g.get("aliases", ids) or ids
+                cve = next((a for a in aliases if str(a).upper().startswith("CVE-")), None) or (ids[0] if ids else "")
+                sev = _cvss_band(g.get("max_severity"))
+                out.append({"tool": "osv-scanner", "category": "sca", "severity": sev,
+                            "key": cve, "file": r.get("source", {}).get("path", ""), "line": 0,
+                            "pkg": name, "cve": cve, "installed": version, "fixed": "", "ecosystem": eco,
+                            "title": f"{name} {version} — {cve} ({', '.join(i for i in ids if i != cve)[:60]})".rstrip(" ()"),
+                            "fingerprint": f"cve|{name}|{cve}"})
+    return out
+
+
+def _norm_trufflehog(data) -> list:
+    """TruffleHog JSON-LINES → secret findings, carrying the VERIFICATION verdict.
+
+    `Verified: true` means the tool authenticated with the credential against the provider — that is
+    the single most actionable finding a security report can contain, so it outranks every heuristic
+    secret hit. Unverified/unknown stays MEDIUM (the detector matched but liveness is unproven)."""
+    out = []
+    rows = data if isinstance(data, list) else []
+    for x in rows:
+        if not isinstance(x, dict):
+            continue
+        det = x.get("DetectorName") or x.get("DetectorType") or "secret"
+        meta = ((x.get("SourceMetadata") or {}).get("Data") or {})
+        fs = meta.get("Filesystem") or meta.get("Git") or {}
+        f = fs.get("file") or fs.get("path") or ""
+        line = fs.get("line") or 0
+        verified = bool(x.get("Verified"))
+        sev = "CRITICAL" if verified else "MEDIUM"
+        note = ("★ VERIFIED LIVE — TruffleHog authenticated with this credential against the provider. "
+                "Rotate it NOW; it is not a maybe."
+                if verified else
+                "detector matched but liveness UNVERIFIED (provider unreachable or key inactive)")
+        out.append({"tool": "trufflehog", "category": "secret", "severity": sev,
+                    "key": str(det), "file": f, "line": line, "verified": verified,
+                    "title": f"secret: {det} — {note}",
+                    "fingerprint": f"secret|{f}|{det}|{line}"})
     return out
 
 
@@ -365,6 +619,44 @@ def _norm_semgrep(data: dict) -> list:
     return out
 
 
+def _norm_gosec(data: dict) -> list:
+    """gosec JSON (`{"Issues":[{severity,confidence,cwe:{id},rule_id,details,file,line}]}`) → sast."""
+    out = []
+    for i in (data.get("Issues") or []):
+        f = i.get("file", "")
+        try:
+            line = int(i.get("line", "0").split("-")[0])   # gosec line is a string, sometimes "12-14"
+        except (ValueError, AttributeError):
+            line = 0
+        rule = i.get("rule_id", "")
+        cwe = (i.get("cwe") or {}).get("id", "")
+        title = (i.get("details") or rule)[:90] + (f" (CWE-{cwe})" if cwe else "")
+        out.append({"tool": "gosec", "category": "sast", "severity": _sev(i.get("severity")),
+                    "key": rule, "file": f, "line": line, "title": title,
+                    "fingerprint": f"sast|{f}|{line}|{rule}"})
+    return out
+
+
+# brakeman uses a 3-level confidence, not a severity — map it (High→HIGH … Weak→LOW).
+_BRAKEMAN_SEV = {"High": "HIGH", "Medium": "MEDIUM", "Weak": "LOW"}
+
+
+def _norm_brakeman(data: dict) -> list:
+    """brakeman JSON (`{"warnings":[{warning_type,message,file,line,confidence,check_name,fingerprint}]}`)."""
+    out = []
+    for w in (data.get("warnings") or []):
+        f = w.get("file", "")
+        line = w.get("line") or 0
+        check = w.get("check_name", "")
+        title = f"{w.get('warning_type', 'warning')}: {w.get('message', '')}"[:90]
+        out.append({"tool": "brakeman", "category": "sast",
+                    "severity": _BRAKEMAN_SEV.get(w.get("confidence", "Medium"), "MEDIUM"),
+                    "key": check, "file": f, "line": line, "title": title,
+                    # brakeman ships a stable per-warning fingerprint — reuse it so re-runs dedup.
+                    "fingerprint": w.get("fingerprint") or f"sast|{f}|{line}|{check}"})
+    return out
+
+
 def _norm_checkov(data) -> list:
     """Checkov `failed_checks` → normalized IaC findings. Checkov emits either ONE object or a LIST
     of objects (one per framework: terraform / dockerfile / github_actions …), so handle both.
@@ -383,12 +675,17 @@ def _norm_checkov(data) -> list:
                         "severity": _sev(c.get("severity") or "MEDIUM"),
                         "key": cid, "file": f, "line": (rng[0] if rng else 0),
                         "title": (c.get("check_name") or cid)[:90],
-                        "fingerprint": f"iac|{f}|{cid}"})
+                        # include the LINE: a Terraform file with 12 unencrypted buckets is 12
+                        # findings, not one. Without it they collapsed and the undercount was
+                        # presented as healthy dedup (same reasoning as the secret fingerprint).
+                        "fingerprint": f"iac|{f}|{cid}|{rng[0] if rng else 0}"})
     return out
 
 
 _PARSERS = {"trivy": _norm_trivy, "gitleaks": _norm_gitleaks, "semgrep": _norm_semgrep,
-            "checkov": _norm_checkov}
+            "checkov": _norm_checkov, "osv-scanner": _norm_osv,
+            "gosec": _norm_gosec, "brakeman": _norm_brakeman,
+            "trufflehog": _norm_trufflehog}
 
 
 def _gitignored(target: Path | None, paths) -> set:
@@ -420,22 +717,47 @@ def _gitignored(target: Path | None, paths) -> set:
         return set()
 
 
-def normalize_findings(scan_results: list, outdir: Path, target: Path | None = None) -> dict:
+def normalize_findings(scan_results: list, outdir: Path, target: Path | None = None,
+                       excludes: list | None = None, include_fixtures: bool = False) -> dict:
     """Merge every scanner's native JSON into one de-duplicated, severity-ranked
     findings.json. Returns a summary (raw vs deduped, by severity/category).
 
     `target` (the scanned repo) enables two bug-066 hygiene passes: drop findings under a
     SKIP_DIR (a scanner re-entered a dir the walker skips), and downgrade working-tree secrets
-    that live in gitignored (never-committed) files."""
+    that live in gitignored (never-committed) files.
+
+    `excludes` (user --exclude paths/globs) is enforced HERE, not only in the per-scanner
+    argv flags: gitleaks/checkov ignore those flags entirely, so without this post-filter a
+    `--exclude 'tests/**'` still surfaced fixture secrets as HIGH (DocGuard field report)."""
     raw = []
+    parse_failed: list = []
+    _parse_attempted: list = []
+    # A scanner that crashed, timed out, or wrote truncated JSON yields zero findings — which the CLI
+    # and briefing render identically to "scanned clean". Track it so silence can be attributed.
+    crashed = [r.get("key") for r in scan_results
+               if r.get("status") or (r.get("exit_code") not in (None, 0, 1))]
     for r in scan_results:
         out, key = r.get("output"), r.get("key")
         parser = _PARSERS.get(key)
         if not (out and parser and Path(out).exists()):
             continue
         try:
-            raw += parser(json.loads(Path(out).read_text() or "{}"))
+            text = Path(out).read_text()
+            _parse_attempted.append(key)
+            if key == "trufflehog":          # JSON-LINES, one finding per line
+                doc = []
+                for ln in text.splitlines():
+                    ln = ln.strip()
+                    if ln.startswith("{"):
+                        try:
+                            doc.append(json.loads(ln))
+                        except ValueError:
+                            continue         # a partial/among-progress line is not fatal
+            else:
+                doc = json.loads(text or "{}")
+            raw += parser(doc)
         except Exception:
+            parse_failed.append(key)          # a truncated/OOM-killed scanner must not read as clean
             continue
 
     # bug-066 (a): a subprocess scanner can re-enter dirs the walker skips (nested worktrees,
@@ -444,6 +766,12 @@ def normalize_findings(scan_results: list, outdir: Path, target: Path | None = N
     before = len(raw)
     raw = [f for f in raw if not _in_skip_dir(f.get("file", ""), target)]
     contamination_dropped = before - len(raw)
+
+    # user --exclude contract: recon honors it via RepoContext, scanners must too. The argv
+    # flags above are best-effort (gitleaks/checkov have none) — this is the guarantee.
+    before = len(raw)
+    raw = [f for f in raw if not _matches_excludes(f.get("file", ""), excludes, target)]
+    user_excluded_dropped = before - len(raw)
 
     # bug-066 (b): working-tree secrets (trivy fs) in GITIGNORED files are local-only / never
     # committed — not a repo leak. Downgrade + annotate rather than report CRITICAL. Gitleaks
@@ -460,6 +788,26 @@ def normalize_findings(scan_results: list, outdir: Path, target: Path | None = N
                 f["title"] += " — local-only (gitignored, never committed; rotate if real, not a repo leak)"
             local_only_downgraded += 1
 
+    # A gitleaks hit whose file is gone from the tree is a HISTORY-only leak — deleting the file did
+    # not un-leak it. Annotate so the remediation is ROTATE, not "already removed".
+    history_only = _annotate_history_only_secrets(raw, target)
+
+    # DocGuard field report F1: secrets in test/fixture files are overwhelmingly PLANTED fakes
+    # (scanner corpora, negative tests). Demote to LOW + annotate — never drop: a real key pasted
+    # into a test is still a committed leak. Mirrors the local-only downgrade above; the doc/
+    # example-file tier already happens at parse time (_is_doc_or_example).
+    test_fixture_downgraded = 0
+    if not include_fixtures:
+        for f in raw:
+            if (f.get("category") == "secret"
+                    and is_test_file(_rel_to(f.get("file", ""), target))
+                    and SEV_ORDER.get(f.get("severity"), 0) >= SEV_ORDER["MEDIUM"]):
+                f["severity"] = "LOW"
+                if "test/fixture" not in f["title"]:
+                    f["title"] += (" — in a test/fixture file (planted fakes are common; "
+                                   "verify + rotate if real, or --include-fixtures)")
+                test_fixture_downgraded += 1
+
     by_fp: dict = {}
     for f in raw:
         fp = f["fingerprint"]
@@ -473,6 +821,12 @@ def normalize_findings(scan_results: list, outdir: Path, target: Path | None = N
             f["tools"] = [f.pop("tool")]
             by_fp[fp] = f
     deduped = sorted(by_fp.values(), key=lambda f: -SEV_ORDER[f["severity"]])
+
+    # ADDITIVE enrichment (never changes severity / count): is the vulnerable dependency actually
+    # imported (reachability), and is the CVE known-exploited / high-EPSS (exploitability)? Both
+    # sharpen triage in the briefing; neither can reintroduce a false positive.
+    reachability = enrichment.enrich_reachability(deduped, target)
+    exploitability = enrichment.enrich_exploitability(deduped)
     (outdir / "findings.json").write_text(json.dumps(deduped, indent=2))
 
     by_sev, by_cat = {}, {}
@@ -480,11 +834,23 @@ def normalize_findings(scan_results: list, outdir: Path, target: Path | None = N
         by_sev[f["severity"]] = by_sev.get(f["severity"], 0) + 1
         by_cat[f["category"]] = by_cat.get(f["category"], 0) + 1
     summaries = [{"severity": f["severity"], "category": f["category"], "title": f["title"],
-                  "file": f["file"], "tools": f["tools"]} for f in deduped]
+                  "file": f["file"], "tools": f["tools"],
+                  # carry enrichment fields so the briefing/ledger/SARIF can render structured badges
+                  **({"reachability": f["reachability"]} if f.get("reachability") else {}),
+                  **({"epss": f["epss"]} if f.get("epss") is not None else {}),
+                  **({"kev": True} if f.get("kev") else {})}
+                 for f in deduped]
     return {"total_raw": len(raw), "total": len(deduped),
             "cross_tool_or_dup_merged": len(raw) - len(deduped),
             "contamination_dropped": contamination_dropped,
+            "user_excluded_dropped": user_excluded_dropped,
             "local_only_downgraded": local_only_downgraded,
+            "test_fixture_downgraded": test_fixture_downgraded,
+            "history_only_secrets": history_only,
+            "reachability": reachability,
+            "exploitability": exploitability,
+            "parse_failed": sorted(set(parse_failed)),
+            "scanner_errors": sorted({c for c in crashed if c}),
             "by_severity": by_sev, "by_category": by_cat,
             # `top` = a short slice for the human briefing; `all` = the FULL ranked set the
             # findings ledger consumes. The ledger must NOT silently drop a HIGH/CRITICAL static

@@ -37,6 +37,40 @@ def _dig(d: dict, dotted: str):
     return cur
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never auto-follow 3xx. For an AUTH judgment a redirect is a MEANINGFUL answer, not a detour:
+    a protected route responding `307 → /login` to an unauthenticated request is the app correctly
+    refusing access. Following it hands back the login page's `200` (HTML), which every probe here
+    then misreads as the endpoint itself being open — the exact false-positive the field report hit
+    (`/api/platform-admin/secrets` reported OPEN when it 307s to /login). Returning None makes urllib
+    surface the 3xx via HTTPError, so `_request` returns the real status (307/302/…)."""
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+# One shared opener so redirects are NOT followed anywhere in the dynamic phase.
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _read_body(resp, limit: int):
+    """Read at most `limit` bytes of a response body. NEVER raises. Returns None if the read FAILED.
+
+    The status code decides every auth verdict here; the body is optional context. Reading it can
+    genuinely fail mid-scan — a server that answers a POST with a 3xx *without consuming the request
+    body* resets the connection (Errno 54), and truncated/chunked bodies can blow up too. Since the
+    caller invokes this from inside an `except HTTPError` handler, an exception here would NOT be
+    caught by the sibling `except Exception` and would abort the entire dynamic phase.
+
+    None (read failed) is deliberately DISTINCT from "" (genuinely empty body). Collapsing them
+    would turn "we don't know what came back" into "nothing came back" — which downgrades a
+    cross-tenant LEAK to 'blocked-empty' and an open endpoint to 'open-empty'. Unknown must never
+    silently read as safe."""
+    try:
+        return resp.read(limit).decode(errors="replace")
+    except Exception:
+        return None
+
+
 def _request(method: str, url: str, token: str | None, timeout: int = 20,
              data: bytes | None = None, cookie: str | None = None):
     headers = {"Accept": "application/json"}
@@ -48,10 +82,15 @@ def _request(method: str, url: str, token: str | None, timeout: int = 20,
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, method=method, headers=headers, data=data)
     try:
-        r = urllib.request.urlopen(req, timeout=timeout)
-        return r.status, r.read(4000).decode(errors="replace")
+        # NOTE: do NOT follow redirects — see _NoRedirect. A 3xx must reach the callers as a 3xx so a
+        # redirect-to-login reads as "blocked", never as the endpoint being open.
+        r = _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+        return r.status, _read_body(r, 4000)
     except urllib.error.HTTPError as e:
-        return e.code, e.read(1000).decode(errors="replace")
+        # An HTTPError IS the answer (401/403/307/404 all decide a verdict) — never lose the status
+        # because the BODY could not be read. See _read_body: an exception raised inside this handler
+        # would NOT be caught by the sibling `except Exception` below and would kill the whole run.
+        return e.code, _read_body(e, 1000)
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
 
@@ -68,7 +107,19 @@ def mint(cfg: dict, role: str) -> dict:
     req = urllib.request.Request(cfg["target"] + cfg.get("login_path", "/api/auth/login"),
                                  data=body, headers={"Content-Type": "application/json"})
     try:
-        d = json.load(urllib.request.urlopen(req, timeout=20))
+        # Use the SHARED no-redirect opener (bug-208 discipline). urlopen would FOLLOW a login
+        # redirect: a 302 → /dashboard replays as a GET with the credentials dropped, and whatever
+        # that page returns gets mined for a token — so a FAILED login can mint a bogus identity and
+        # the whole BOLA matrix then runs against two fake tenants. A login that redirects instead of
+        # returning JSON is a configuration error we must REPORT, not silently follow.
+        resp = _NO_REDIRECT_OPENER.open(req, timeout=20)
+        d = json.load(resp)
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            return {"error": f"login returned {e.code} → {e.headers.get('Location')} instead of a JSON "
+                             "token (cookie-session login?). Point --config login_path at the JSON "
+                             "auth endpoint, or supply tokens directly."}
+        return {"error": f"HTTP {e.code} from the login endpoint"}
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"}
     token = _dig(d, cfg.get("token_json_path", "tokens.accessToken"))
@@ -83,6 +134,28 @@ def _first_tenant(raw):
     TypeError, uncaught) and a scalar string silently yields a single-CHARACTER tenant."""
     tenants = raw if isinstance(raw, list) else ([raw] if raw is not None else [])
     return tenants[0] if tenants else None
+
+
+# HTTP codes that mean "this route is GATED when unauthenticated". 3xx belongs here: a redirect to a
+# login page is a refusal (bug-208). Used as the baseline test for the forged-token probe and as the
+# 'protected' set elsewhere, so all probes agree on what "blocked" looks like.
+_GATED_CODES = {401, 403, 301, 302, 303, 307, 308}
+
+# A 200 that is actually a DENIAL. The other half of bug-208: plenty of apps answer an unauthenticated
+# API call with `200 {"user":null,"error":"not authenticated"}` or an SPA/login HTML shell instead of a
+# 401. Scoring those as "OPEN-no-auth" is the same catastrophic false positive as following a redirect.
+# Deliberately TIGHT — only unambiguous denial markers, so a genuinely open endpoint is not hidden.
+_SOFT_DENY = re.compile(
+    r'"(?:user|session|data)"\s*:\s*null'
+    r'|not\s+authenticated|unauthenticated|unauthorized|not\s+logged\s?in|must\s+be\s+logged\s?in'
+    r'|please\s+(?:log|sign)\s?in|login\s+required|authentication\s+required'
+    r'|"error"\s*:\s*"(?:forbidden|unauthorized|auth[^"]*)"'
+    r'|<title>[^<]*(?:log\s?in|sign\s?in)[^<]*</title>', re.I)
+
+
+def _looks_like_denial(body) -> bool:
+    """True when a 2xx body is really an 'access refused' response (soft deny)."""
+    return bool(body) and bool(_SOFT_DENY.search(body[:2000]))
 
 
 def _no_records(body: str) -> bool:
@@ -124,7 +197,10 @@ def _tenant_only_get_endpoints(facts: dict, param: str) -> list:
         if e.get("method") != "GET":
             continue
         params = brace.findall(e.get("path", ""))
-        if params == [param]:
+        # SAFETY: every OTHER probe filters side-effecting paths; this one did not — and it runs
+        # AUTHENTICATED, so it is the most likely to actually execute. Without this websec would GET
+        # /api/groups/{id}/send-invoices (twice, once per direction) against the user's test env.
+        if params == [param] and not SIDE_EFFECTING.search(e.get("path", "")):
             out.append(e["path"])
     return sorted(set(out))
 
@@ -149,6 +225,15 @@ def cross_tenant_bola(cfg: dict, facts: dict) -> dict:
             code, body = _request("GET", url, atk["token"])
             if code in (401, 403, 404):
                 verdict = "blocked"
+            elif code in (200, 206) and body is None:
+                # the read FAILED — we do not know whether the other tenant's data came back.
+                # Never let "unknown" collapse into "blocked-empty": that would report a possible
+                # cross-tenant LEAK (the most severe verdict here) as safe.
+                verdict = "investigate (200 but response body unreadable — re-run)"
+            elif code in (200, 206) and _looks_like_denial(body):
+                # a 200 that SAYS "forbidden"/"not authenticated" is a refusal. Scoring it a LEAK
+                # emitted a CRITICAL BOLA finding AND fed the calibration oracle is_real=True.
+                verdict = "blocked (200 soft-deny)"
             elif code in (200, 206):
                 verdict = "blocked-empty" if _no_records(body) else "LEAK"  # structural, not string-match
             else:
@@ -173,9 +258,16 @@ def cross_tenant_bola(cfg: dict, facts: dict) -> dict:
 
 # GET endpoints that are NOT safe to hit even read-only — they trigger real work
 # (cron ticks, scraping, content generation, seeding, sending, uploads).
+# Paths whose mere GET/POST may DO something (send mail, run a job, mutate state) — every probe skips
+# them. Each alternative is bounded by `(?![\w-])` so it matches a whole path SEGMENT or a hyphenated
+# action, never a longer word: `generate` must not swallow `/api/generated-content`, `/send` must not
+# swallow `/api/sender-profiles`, `/run` must not swallow `/api/runners`. Over-matching here is not a
+# safety win — it silently removes an endpoint from EVERY probe, so a real vulnerability goes untested.
 SIDE_EFFECTING = re.compile(
-    r"/cron|/seed|generate|regenerate|/trigger|/sync|/send|/run\b|social-image|"
-    r"sponsor-post|upload|/refresh|/rebuild|/process|/dispatch|/import|/export|/scrape(?![\w-])", re.I)
+    r"/cron(?![\w-])|/seed(?![\w-])|(?:re)?generate(?![\w-])|/trigger(?![\w-])|/sync(?![\w-])|"
+    r"/send(?![\w-])|/send-[\w-]+|/run(?![\w-])|social-image|sponsor-post|upload(?![\w-])|"
+    r"/refresh(?![\w-])|/rebuild(?![\w-])|/process(?![\w-])|/dispatch(?![\w-])|/import(?![\w-])|"
+    r"/export(?![\w-])|/scrape(?![\w-])", re.I)
 
 
 # When NOTHING enforces auth, the likeliest cause in a test env is a fail-OPEN auth
@@ -212,8 +304,14 @@ def unauth_reachability(target: str, facts: dict, max_endpoints: int = 50) -> di
         n = len(body) if isinstance(body, str) else 0
         if code in (401, 403):
             verdict = "protected"
-        elif code in (301, 302, 307, 308):
+        elif code in (301, 302, 303, 307, 308):
             verdict = "redirect (likely to login)"
+        elif code in (200, 206) and body is None:
+            # read failed → we do NOT know what came back. Never let unknown read as "open-empty".
+            verdict = "open? (200 but body unreadable — re-run)"
+        elif code in (200, 206) and _looks_like_denial(body):
+            # the other half of bug-208: a 200 that SAYS "not authenticated" is a refusal, not access.
+            verdict = "soft-deny (200 but body says not authenticated — verify)"
         elif code in (200, 206) and n > 2:
             verdict = "OPEN-no-auth"
         elif code in (200, 206):
@@ -227,6 +325,11 @@ def unauth_reachability(target: str, facts: dict, max_endpoints: int = 50) -> di
     openish = [r for r in results if r["verdict"] == "OPEN-no-auth"]
     protected = [r for r in results if r["verdict"] in ("protected", "redirect (likely to login)")]
     fail_open = len(results) >= 3 and not protected and bool(openish)
+    # TARGET UNREACHABLE: every probe failed at the transport layer (status None) — a typo'd --target,
+    # an app that isn't up yet, a CI race. Without this the run reports "0/N reachable — all gated ·
+    # authn_trustworthy", i.e. a clean bill of health for a host that was never contacted. Same class
+    # as bug-208: a transport reality silently converted into a security verdict.
+    unreachable = bool(results) and all(r["status"] is None for r in results)
     return {
         "target": target,
         "mode": "STRICT read-only · unauthenticated · GET-only · side-effecting paths skipped",
@@ -235,11 +338,16 @@ def unauth_reachability(target: str, facts: dict, max_endpoints: int = 50) -> di
         "open_no_auth": openish,
         "results": results,
         "endpoints_over_cap": over_cap,
+        "target_unreachable": unreachable,
         "fail_open_suspected": fail_open,
-        "authn_trustworthy": not fail_open,
-        "warning": FAIL_OPEN_WARNING if fail_open else "",
-        "summary": f"{len(openish)}/{len(results)} data-read GET endpoints reachable WITHOUT auth"
-                   + (" — review whether these should be public" if openish else " — all gated")
+        "authn_trustworthy": not (fail_open or unreachable),
+        "warning": (f"⚠ TARGET UNREACHABLE — every request to {target} failed at the transport layer. "
+                    "This is NOT a clean result: nothing was tested. Check the URL/port and that the "
+                    "app is running." if unreachable else (FAIL_OPEN_WARNING if fail_open else "")),
+        "summary": ("⚠ TARGET UNREACHABLE — 0 endpoints actually tested; this is NOT an all-clear"
+                    if unreachable else
+                    f"{len(openish)}/{len(results)} data-read GET endpoints reachable WITHOUT auth"
+                    + (" — review whether these should be public" if openish else " — all gated"))
                    + (f"  ·  ⚠ {over_cap} more over the {max_endpoints}-endpoint cap NOT tested" if over_cap else "")
                    + ("  ·  ⚠ FAIL-OPEN SUSPECTED (nothing enforced auth — results untrustworthy)" if fail_open else ""),
     }
@@ -270,9 +378,21 @@ def write_auth_enforcement(target: str, facts: dict, max_endpoints: int = 80) ->
         code, _ = _request(method, url, token=None, data=b"{}")
         if code in (401, 403):
             verdict = "auth-enforced"
+        elif code in (301, 302, 303, 307, 308):
+            # a redirect (typically → /login) means the write was BOUNCED, not executed — auth is
+            # enforced. Since _request no longer follows redirects, this is now reachable instead of
+            # the login page's 200 being misread as EXECUTED-UNAUTH (critical FP).
+            verdict = "auth-enforced"
         elif code in (200, 201, 204):
             verdict = "EXECUTED-UNAUTH"
-        elif code in (400, 422, 404, 405, 409, 415):
+        elif code in (404, 405):
+            # NOT evidence of a missing auth gate. A 405 comes from the ROUTER, before any auth
+            # middleware — it proves the method isn't routed, nothing about authorization. A 404 is
+            # usually a phantom route recon over-extracted. Treating either as "reached the handler"
+            # produced a HIGH missing-auth finding AND fed the calibration oracle a confirmed-real
+            # sample. unauth_reachability already gives 404 a neutral verdict; match it.
+            verdict = f"http-{code} (route/method not present — inconclusive, not an auth signal)"
+        elif code in (400, 422, 409, 415):
             verdict = "no-auth-gate (reached handler/validation)"
         else:
             # 500 (and any other code) is INCONCLUSIVE: a 500 may be the auth layer itself throwing,
@@ -358,7 +478,7 @@ def forged_token_bypass(target: str, facts: dict, cookie_names=None,
         url = target + path
         body = b"{}" if method in WRITE_VERBS else None
         base_code, _ = _request(method, url, token=None, data=body)
-        if base_code not in (401, 403):
+        if base_code not in _GATED_CODES:
             continue  # only routes that are gated WITHOUT auth tell us anything about forgery
         # Bearer first (cheapest, most universal); only forge into each known auth cookie if
         # Bearer didn't reach the handler — short-circuits to keep request volume (and
@@ -388,9 +508,17 @@ def forged_token_bypass(target: str, facts: dict, cookie_names=None,
         "bypassed": bypassed,
         "results": results,
         "endpoints_over_cap": over_cap,
-        "summary": f"{len(bypassed)}/{len(results)} gated route(s) accepted a forged unsigned token"
-                   + (" — ⚠ SIGNATURE NOT VERIFIED (CWE-347 auth bypass)" if bypassed
-                      else " — all rejected the forged token")
+        # NOT_RUN is not a PASS. If no route presented a gated baseline there was nothing to forge
+        # against, so "all rejected the forged token" would be an affirmative all-clear for a probe
+        # that never ran (it read that way on every redirect-gated app before _GATED_CODES).
+        "inconclusive": not results,
+        "summary": ("⚠ INCONCLUSIVE — no route returned a gated (401/403/3xx) baseline, so the "
+                    "forged-token probe had nothing to test. This is NOT a pass: check the target is "
+                    "up and that these routes really require auth."
+                    if not results else
+                    f"{len(bypassed)}/{len(results)} gated route(s) accepted a forged unsigned token"
+                    + (" — ⚠ SIGNATURE NOT VERIFIED (CWE-347 auth bypass)" if bypassed
+                       else " — all rejected the forged token"))
                    + (f"  ·  ⚠ {over_cap} more over the {max_endpoints}-endpoint cap NOT tested" if over_cap else ""),
     }
 

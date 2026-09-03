@@ -7,7 +7,135 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-07-19
+
+**Aim the pentest, then prove the aim.** This round adds the planning layer that turns websec's recon
+into a testing plan, closes the loop with real scans — and then hardens the result against a class of
+defect found by dogfooding: a transport or protocol reality (a redirect, a dead socket, a scanner that
+never ran) being silently converted into a security verdict.
+
+### Added — the planning trio
+
+- **§3a Attack-surface inventory** + `attack-surface.json` — one ranked row per endpoint (method/path →
+  handler → auth verdict → path params → risk tags → sinks in that file → an explainable risk score
+  with reasons). The "test in this order" table. Sink attribution is FILE-scoped and says so.
+- **§4b DAST prediction** — the concrete scanner alert each static finding will raise (`missing-csp` →
+  ZAP 10038/10055, `sqli` → ZAP 40018 / sqlmap, `ssrf` → Nuclei OAST…), *and* the blind spots no
+  scanner can find (BOLA, missing-auth, mass-assignment, RLS, secrets, supply-chain) with why — so a
+  clean scan is never mistaken for "safe". Plus "scan answers not to trust at face value".
+- **§5b Pentest runbook** — a phased, pre-aimed plan (safe recon → authz with two identities →
+  injection at sink-backed endpoints only), each item carrying a real target, a tool command and a
+  confirm/disconfirm oracle. Phase 3 is gated behind an explicit authorization warning.
+- **§5c Fix prompts** — one paste-ready instruction per finding, each ending in a class-specific
+  VERIFY step (BOLA → re-run the two-identity probe; secret → ROTATE, deleting doesn't un-leak).
+- **§4c FP pre-triage** — tags findings a reviewer/LLM-reviewer routinely filters, with the reason.
+  Tags only; never drops.
+- **§3e OpenAPI contract** — shadow (undocumented) endpoints diffed from SOURCE, stale spec entries,
+  and contract hygiene. An unusable spec produces NO verdict rather than a wrong one.
+
+### Added — integration & coverage
+
+- `websec run --diff REF` — PR scoping with exact changed-hunk line ranges (`diff-scope.json`), and
+  `--fail-on` narrows to changed files.
+- `websec emit-context` — recon as a Claude Code SessionStart `additionalContext` envelope, so any
+  agent starts pre-scoped.
+- `websec calibrate --ingest-dast` — feed a real ZAP/Nuclei report back to confirm/refute predictions
+  and personalise `P(real)`.
+- **Reachability + EPSS/KEV enrichment** for dependency CVEs ("reachable AND exploitable"), with
+  `scripts/refresh-epss-kev.sh`.
+- `--sbom` (CycloneDX/SPDX), **osv-scanner** wired as a second SCA engine, **gosec**/**Brakeman**
+  per-language SAST, opt-in **TruffleHog** `--verify-secrets`, MCP `env`/`headers` secret detection,
+  and HISTORY-ONLY secret flagging.
+
+### Fixed — verdict correctness (the headline)
+
+- **Redirects are no longer followed when judging auth** (bug-208). A route answering `307 → /login`
+  was scored as the login page's `200` and reported **OPEN-no-auth** — reported live on a real repo
+  against `/api/platform-admin/secrets`. All three auth probes were affected.
+- **A 200 that means "denied"** (`{"user":null,"error":"not authenticated"}`, a login/SPA shell) is no
+  longer reported open (bug-210).
+- **A crash mid-scan no longer aborts the run** — a failed body read kept the status (bug-209).
+- **The forged-token probe is no longer dead on redirect-gated apps** and reports INCONCLUSIVE rather
+  than a pass when nothing was testable (bug-210).
+- **An unreachable target is no longer a clean bill of health** (bug-210).
+- **`mint()` no longer follows a login redirect**, which could mint a bogus identity and run the whole
+  BOLA matrix against two fake tenants (bug-210).
+- **Write findings are no longer deleted by a GET's verdict** — dynamic correlation is method-exact
+  (bug-211); and every "gated" verdict is recognised as protection, guarded by a drift test.
+- **The calibration overlay can no longer be poisoned** by an untrustworthy run or by a passive-only
+  scan's silence (bug-212).
+- **`--diff --fail-on` now gates on access-control findings** (they carry a route path, so they were
+  always "untouched"), the line-in-hunk validation actually runs, and git config can't empty the
+  scope (bug-213).
+- **The authenticated BOLA probe no longer fires side-effecting endpoints** like `/send-invoices`
+  (bug-214); a 200 soft-deny is no longer a CRITICAL "leak"; IaC findings no longer collapse across
+  resources; UNKNOWN severity can trip a gate.
+- **`SIDE_EFFECTING` no longer over-matches**, which silently hid `/api/generated-content`,
+  `/api/sender-profiles` and `/api/runners` from every probe (bug-216).
+- Secrets in `.github/workflows/` and dependency manifests are no longer demoted as "documentation
+  placeholders"; oversized files are disclosed; SARIF no longer emits route paths as unmappable
+  artifact URIs; copy-paste commands are shell-safe (bug-215).
+
+### Testing
+
+413 → **551 tests**. The real-server probe tests were de-flaked (threading + socket close); several
+tests that had asserted wrong behavior as correct were corrected. Self-scan ledger unchanged
+throughout — every change strictly additive or a correction.
+
+
+## [0.11.0] — 2026-07-11
+
+Distribution & integration round — reach every agent host, run as a local guardrail, and compose with
+a knowledge graph. Adapted from a review of [graphify](https://github.com/Graphify-Labs/graphify);
+websec keeps its zero-runtime-deps guarantee throughout (stdlib-only HTTP + JSON graph parsing).
+
 ### Added
+
+- **MCP over HTTP** (`websec mcp --http`). The MCP server gained an HTTP JSON-RPC transport alongside
+  stdio, so a team can point one URL at the recon tools instead of every client spawning its own
+  process. Built on the stdlib `http.server` — **no starlette, no new dependency** — with a
+  `GET /health` endpoint and a `POST` JSON-RPC endpoint. Binds `127.0.0.1:8733` by default (the tools
+  read local paths, so localhost-only unless `--host` is set on a trusted network); still read-only.
+  The request handler was refactored into a transport-agnostic `process()` shared by both transports.
+  11 new tests (incl. a live HTTP round-trip).
+
+- **`BENCHMARKS.md`** — open, reproducible measurement methodology: coverage (`websec proof` 10/10),
+  calibrated precision with Wilson 95% CIs from the labeled corpus (n=59), the zero-dependency /
+  determinism guarantees, and a documented identical-conditions protocol for a future Semgrep/Bandit
+  comparison (no head-to-head numbers are claimed until that harness is run). Adapted from graphify's
+  benchmark discipline.
+
+- **Blast-radius enrichment from a graphify knowledge graph** (`graph_enrich.py`, opt-in, zero new
+  deps). If the scanned repo has `graphify-out/graph.json` (or `--graph <file>` is passed), each
+  finding is tagged with how much of the app transitively **depends on** the vulnerable code —
+  reverse-reachability over dependency edges (calls/imports/references/inherits/…). A SQLi in a
+  leaf handler and the same SQLi in a shared helper imported by 40 modules stop looking equally
+  urgent. Findings gain a `graph` block (`nodes`, `blast_radius`, `dependents` sample, `community`)
+  and the ledger a `graph_enrichment` summary. Pure stdlib JSON (never imports tree-sitter, so the
+  zero-runtime-deps guarantee holds), reverse-BFS bounded at 20k visits with disclosed truncation,
+  and wrapped so a malformed/oversized graph can never fail a run. **Surfaced in every consumer**: a
+  ranked "★ Blast radius" section in `AGENT-BRIEFING.md` (verify high-radius findings first), a
+  per-finding blast-radius line in `REPORT.md`, and a `blastRadius` property + message note in SARIF
+  (so GitHub Code Scanning sees it too). 14 new tests.
+
+- **`websec hooks` — git guardrail** (`hooks.py`). Wires the baseline-diff into git so websec runs
+  automatically per commit/push: `hooks install` writes an advisory **post-commit** hook (recon-only,
+  ~1s, prints a `baseline: N new` heads-up, never blocks); `hooks install --pre-push` writes a
+  blocking **pre-push gate** that fails the push when NEW findings at/above `WEBSEC_HOOK_FAIL_ON`
+  (default `high`) are introduced. Marker-delimited install/uninstall (appends to and preserves an
+  existing hook), interpreter pinned + allowlist-sanitized so it survives pipx/uv isolation without
+  shell-injection risk, hooks dir resolved via `git rev-parse` (worktrees + core.hooksPath aware),
+  and old guardrail runs pruned to the last 5. `WEBSEC_SKIP_HOOK=1` overrides. Stdlib only, 10 new
+  tests incl. an end-to-end real-commit run. Adapted from graphify's hook installer.
+
+- **`websec install <host>` — multi-host agent installer** (`install.py`). Teaches any of the core
+  agent hosts to reach for websec-validator on a security review: `claude`, `codex`, `cursor`,
+  `gemini`, `aider`, plus a `generic` `AGENTS.md` writer. Skill-style hosts (Claude, Cursor) get a
+  dedicated skill/rule file; shared-instruction hosts (Codex/Gemini/Aider/generic) get an idempotent
+  marked block injected into their standing-instructions file without clobbering the user's own
+  content. `--user` installs home-wide, `--uninstall` removes cleanly, `websec install status` lists
+  what's present. Closes the gap between the README's "any agent can act on it" and shipping only a
+  Claude plugin. Stdlib only, path-safety-guarded, 12 new tests.
 
 - **No-Row-Level-Security detection** (`missing-rls` class, in `schemas.py` + the ledger) — committed
   Postgres/Supabase DDL declares owner/tenant-scoped tables but ships **zero** `CREATE POLICY` /
@@ -49,9 +177,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - PyPI metadata: trove classifiers and `[project.urls]` (homepage, docs, changelog, issues) —
   populates the sidebar on the PyPI project page from the next release.
 
+- **Fixture/example code is scoped out of the attack surface.** Test/example/fixture routes are split
+  out (kept in `FACTS.json` under `fixture_endpoints`, counted but not probed) so a project that
+  vendors a demo app isn't profiled as if that demo were the product; secrets in fixture files are
+  demoted to LOW and annotated rather than dropped. `--include-fixtures` treats all of it as product
+  code. Fixture package manifests no longer drive framework detection. Also adds raw-server detection.
+
 ### Changed
 
 ### Fixed
+
+- **`--exclude` now reaches every scanner** (bug-205). It was honored by trivy/semgrep but dropped by
+  the gitleaks/checkov paths and the findings post-filter (which only excluded built-in `SKIP_DIRS`).
+  Added a single post-filter choke point that applies every `--exclude` glob across all scanners, with
+  a disclosed `user_excluded_dropped` hygiene counter.
 
 ### Removed
 
@@ -507,7 +646,8 @@ The initial public line. Highlights across 0.2.1–0.2.9:
 ### Fixed
 - Scanner-contamination and rate-limit fixes (agent-wallet dogfood).
 
-[Unreleased]: https://github.com/raccioly/websec-validator/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/raccioly/websec-validator/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/raccioly/websec-validator/compare/v0.10.0...v0.11.0
 [0.4.2]: https://github.com/raccioly/websec-validator/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/raccioly/websec-validator/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/raccioly/websec-validator/compare/v0.3.0...v0.4.0

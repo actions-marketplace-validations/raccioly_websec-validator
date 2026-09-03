@@ -35,8 +35,20 @@ _PATHLIKE = re.compile(r"[\w./\\-]+\.[A-Za-z0-9]{1,6}$")
 
 
 def _is_pathlike(loc: str) -> bool:
+    """True only for something that can anchor to a REPO FILE.
+
+    A route path (`/api/platform-admin/secrets`, `GET /api/x`) contains "/" but matches no artifact,
+    and emitting it as a physicalLocation gives GitHub Code Scanning a URI it cannot map — the result
+    is dropped or unanchored instead of rendering as the intended locationHint. Require a real
+    file-ish shape: not absolute-with-no-extension, and no "METHOD /path" prefix."""
     loc = (loc or "").strip()
-    return bool(loc) and not loc.startswith("(") and (bool(_PATHLIKE.search(loc)) or "/" in loc)
+    if not loc or loc.startswith("("):
+        return False
+    if re.match(r"^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+/", loc):
+        return False                      # "GET /api/x" — a route, not a file
+    if loc.startswith("/") and not _PATHLIKE.search(loc):
+        return False                      # "/api/admin/users" — absolute route path, no extension
+    return bool(_PATHLIKE.search(loc)) or "/" in loc
 
 
 def _rule_id(attack_class: str) -> str:
@@ -51,7 +63,11 @@ def to_sarif(ledger: dict, facts: dict | None = None, tool_version: str = "0") -
     # one rule per distinct attack class, carrying the standards citation + remediation
     rules: dict[str, dict] = {}
     results: list[dict] = []
-    for f in findings:
+    # Acknowledged findings stay IN the SARIF log but carry a `suppressions` block (SARIF 2.1.0):
+    # GitHub/viewers keep them visible + attributable but exclude them from active alert counts —
+    # exactly "shown, not gating". `total` in properties already excludes them (ledger.total).
+    _acked = [(f, True) for f in (ledger.get("acknowledged") or [])]
+    for f, _is_suppressed in [(f, False) for f in findings] + _acked:
         ac = f.get("attack_class", "finding")
         rid = _rule_id(ac)
         std = f.get("standards", {}) or {}
@@ -88,6 +104,11 @@ def to_sarif(ledger: dict, facts: dict | None = None, tool_version: str = "0") -
         if cal.get("p") is not None:
             msg += f"\n\nCalibrated P(real)={cal.get('p')} (basis={cal.get('basis')}, n={cal.get('n')})."
 
+        graph = f.get("graph") or {}
+        radius = graph.get("blast_radius")
+        if radius:
+            msg += f"\n\nBlast radius: {radius} module(s) transitively depend on this code (graph-derived)."
+
         result = {
             "ruleId": rid,
             "level": _SARIF_LEVEL.get(f.get("severity", "LOW"), "note"),
@@ -99,6 +120,7 @@ def to_sarif(ledger: dict, facts: dict | None = None, tool_version: str = "0") -
                 "category": f.get("category"),
                 "calibrated": cal or None,
                 "security-severity": _SECURITY_SEVERITY.get(f.get("severity", "LOW"), "3.0"),
+                "blastRadius": radius if radius else None,
             },
         }
         loc = f.get("location", "")
@@ -114,6 +136,9 @@ def to_sarif(ledger: dict, facts: dict | None = None, tool_version: str = "0") -
             result["properties"]["locationHint"] = loc or "(project-level)"
         if f.get("baseline_state"):
             result["baselineState"] = f["baseline_state"]   # new | unchanged | updated | absent
+        if _is_suppressed:
+            result["suppressions"] = [{"kind": "external",
+                                       "justification": f.get("ack_reason", "acknowledged")}]
         results.append(result)
 
     return {
@@ -158,6 +183,7 @@ def to_json(ledger: dict, facts: dict | None = None, tool_version: str = "0", ts
             "by_severity": ledger.get("by_severity", {}),
             "by_confidence": ledger.get("by_confidence", {}),
             "suppressed": ledger.get("suppressed", 0),
+            "acknowledged": ledger.get("acknowledged_n", 0),
             "dynamic_included": ledger.get("dynamic_included", False),
         },
         "calibration": ledger.get("calibration", {}),
