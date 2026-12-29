@@ -11,6 +11,7 @@
 # Env: APPSYNC_URL=https://xxxx.appsync-api.<region>.amazonaws.com/graphql
 #      APPSYNC_API_KEY=da2-... (or AUTH_HEADER='Authorization: <jwt>'). TEST instance only.
 set -uo pipefail
+source "$(dirname "$0")/_lib.bash" || exit 2
 cd "$(dirname "$0")"
 URL="${APPSYNC_URL:-FILL_ME}"
 [ "${URL#FILL}" != "$URL" ] && { echo "Set APPSYNC_URL=https://<id>.appsync-api.<region>.amazonaws.com/graphql"; exit 2; }
@@ -26,7 +27,7 @@ JUNK="$(python3 -c "print('{\"query\":\"query{__schema{types{name}}}\",\"variabl
 
 try() {
   local label="$1" data="$2"
-  local resp; resp=$(curl -s -m 10 -X POST "$URL" "${HDR[@]}" -H 'content-type: application/json' -d "$data" 2>&1 || true)
+  local resp; resp=$(curl -s -m 10 -X POST "$URL" ${HDR[@]+"${HDR[@]}"} -H 'content-type: application/json' -d "$data" 2>&1 || true)
   if printf '%s' "$resp" | grep -q '"__schema"\|"types"\|"queryType"'; then
     printf '  FAIL  %-18s → introspection RETURNED THE SCHEMA\n' "$label"; return 1
   elif printf '%s' "$resp" | grep -qi 'forbidden\|waf\|blocked\|403'; then
@@ -40,4 +41,4 @@ try "plain"            "$PLAIN"   || fails=$((fails+1))
 try "unicode-escape"   "$ESCAPED" || fails=$((fails+1))
 try "junk-byte-pad"    "$JUNK"    || fails=$((fails+1))
 echo "summary: $fails introspection vector(s) returned the schema (WAF ineffective if the escaped/junk variant won)"
-exit "$fails"
+exit $((fails > 0 ? 1 : 0))

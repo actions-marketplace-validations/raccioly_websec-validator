@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "websec-validator"
-version = "0.12.0"
+version = "0.28.0"
 description = "Defensive, local-first security recon that briefs your AI coding agent on your own codebase — read-only by default (code in, artifacts out): facts + tailored probe scripts, no LLM, no server, no running app."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,6 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Security",
     "Topic :: Software Development :: Quality Assurance",
 ]
@@ -38,6 +39,9 @@ Issues = "https://github.com/raccioly/websec-validator/issues"
 
 [project.scripts]
 websec = "websec_validator.cli:main"
+# PostToolUse agent-loop hook. A console script rather than `python -m …` so the plugin's
+# hooks.json does not have to guess an interpreter path.
+websec-agent-hook = "websec_validator.agenthook:main"
 websec-mcp = "websec_validator.mcp_server:serve"
 
 [tool.setuptools]
@@ -47,4 +51,4 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-websec_validator = ["templates/probes/*", "templates/reports/*", "rules/*.yml", "corpus.json", "calibration.json", "schemas/*.json"]
+websec_validator = ["templates/probes/*", "templates/reports/*", "templates/demo/*", "rules/*.yml", "corpus.json", "calibration.json", "pairs.json", "schemas/*.json", "research/*.json"]

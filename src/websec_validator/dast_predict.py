@@ -93,13 +93,14 @@ _BLIND_SPOTS: dict = {
     "webhook-forgery": "needs a crafted unsigned callback delivered to your endpoint.",
     "secret": "committed credentials live in the repo/git history — a black-box scan cannot see them.",
     "cve": "dependency CVEs are inventory-derived; a scanner only sees them if a version banner leaks.",
+    "deprecated-dependency": "an unmaintained dependency is inventory-derived, never visible in a response.",
     "malicious-install-script": "build/install-time RCE never appears in a request.",
     "lockfile-drift": "supply-chain drift is a build artifact, not a runtime response.",
     "excessive-agency": "AI-agent tool permissions are config, not an HTTP surface.",
     "llm-prompt-injection": "needs adversarial content routed through the model's context.",
     "llm-insecure-output": "requires observing model output reaching an executable sink.",
     "pii-exposure": "a scanner may see the field but cannot know it's regulated personal data.",
-    "entitlement-revocation-bypass": "licence/seat logic is stateful business logic.",
+    "entitlement-revocation-bypass": "license/seat logic is stateful business logic.",
     "timing-unsafe-compare": "a timing side-channel needs statistical measurement, not a crawl.",
     "weak-password-hash": "the hash algorithm is invisible from outside.",
 }
@@ -128,12 +129,24 @@ def predict(facts: dict, ledger: dict | None) -> dict:
 
     # a GraphQL surface with introspection on is predictable straight from facts, even with no finding
     gq = facts.get("graphql", {}) or {}
-    if gq.get("present") and gq.get("introspection_enabled") and \
+    introspection_on = bool(gq.get("introspection_enabled")) or str(gq.get("introspection", "")).lower() in {
+        "likely-enabled", "enabled", "reachable", "appsync-reachable", "on"
+    }
+    if gq.get("present") and introspection_on and \
             not any(r["attack_class"] == "graphql" for r in predicted.values()):
         s, a, i, w = _DAST_MAP["graphql"]
+        ep = gq.get("endpoint")
+        if not ep:
+            eps_list = gq.get("endpoints") or []
+            for item in eps_list:
+                parts = str(item).strip().split(None, 1)
+                if len(parts) == 2 and parts[1].startswith("/"):
+                    ep = parts[1]
+                    break
+            ep = ep or (str(eps_list[0]) if eps_list else "(graphql endpoint)")
         predicted[(s, a, i)] = {"scanner": s, "alert": a, "alert_id": i, "why": w,
                                 "attack_class": "graphql",
-                                "sources": [gq.get("endpoint", "(graphql endpoint)")],
+                                "sources": [ep],
                                 "severity": "MEDIUM"}
 
     pred = sorted(predicted.values(), key=lambda r: (r["scanner"], r["alert"]))

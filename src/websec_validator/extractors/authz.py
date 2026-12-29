@@ -24,6 +24,247 @@ import re
 from pathlib import Path
 
 from .base import Extractor, RepoContext, is_client_file, is_test_file
+from .profiles import service_for
+from .syntax import without_comments, expression_end, in_literal, js_functions
+from .framework_auth import fastapi_guards
+from .jvm import JVM_SUFFIXES
+from .spring_security import SpringSecurity
+
+
+# --- Spec-first routes: find the code that actually implements the operation ------------------
+_SPEC_FILE = re.compile(r"\.(?:ya?ml|json)$", re.I)
+
+
+def _is_spec_derived(code_path: str) -> bool:
+    """A route whose 'handler' is an API description document rather than source."""
+    from .routes import SPEC_PATH
+    return bool(code_path) and bool(SPEC_PATH.search(code_path)) and bool(_SPEC_FILE.search(code_path))
+
+
+def operation_body(text: str, function_name: str, suffix: str) -> str:
+    """The source of ONE named function, or "" when it cannot be located exactly.
+
+    Guard detection is otherwise file-level, which is the right trade for a handler file written
+    one-route-per-file but wrong for a spec-first app: VAmPI puts nine operations in
+    `api_views/users.py`, six of which validate a token inline and three of which deliberately do
+    not. Crediting the file would mark `/users/v1/_debug` — an unauthenticated user dump — as
+    guarded, converting three true positives into false negatives. A false negative is the
+    dangerous direction for a security tool, so the guard decision is narrowed to the exact
+    function the spec's `operationId` names.
+
+    Python uses `ast`, which is exact. Returning "" on any doubt makes the caller fall back to
+    file-level analysis rather than silently crediting or clearing a route.
+    """
+    if not (text and function_name):
+        return ""
+    if suffix == ".py":
+        import ast as _ast
+        import warnings as _warnings
+        try:
+            # Target source is data. A deprecation or invalid-escape warning in THEIR code must not
+            # surface as output from OUR tool (VAmPI's users.py raises one), so parsing is silenced.
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("ignore")
+                tree = _ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError):
+            return ""
+        for node in _ast.walk(tree):
+            if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and node.name == function_name:
+                return _ast.get_source_segment(text, node) or ""
+        return ""
+    for scope in js_functions(text):
+        if scope.get("name") == function_name and scope.get("complete"):
+            return scope.get("body", "") or ""
+    return ""
+
+
+# --- Express per-route middleware: `app.get("/dashboard", isLoggedIn, handler)` ---------------
+# The dominant Express guard form, and one the file-level check cannot use: `/` and `/dashboard`
+# live in the same file and disagree, so crediting the FILE would clear the unguarded routes.
+# `alias_call` does not see it either — it requires a CALL (`withAuth(`), and here the middleware is
+# an argument REFERENCE. On NodeGoat this left all 20 routes reported unguarded when 14 are guarded.
+#
+# A name counts only when it reads as authentication, either directly (`requireAuth`) or through a
+# local binding whose right-hand side does (`const isLoggedIn = sessionHandler.isLoggedInMiddleware`).
+# Role-only names (`isAdmin`) are NOT credited on their own: a role check is not proof that identity
+# was ever established, and over-crediting hides the finding this tool exists to produce.
+_AUTHN_NAME = re.compile(
+    r"auth(?:enticat|oriz)?\w*|login|logged[_-]?in|session|token|jwt|passport|credential|verif\w*user",
+    re.I)
+_MW_BINDING = re.compile(r"\b(?:const|let|var)\s+(\w+)\s*=\s*([^;\n]{1,200})")
+_IDENTIFIER = re.compile(r"^[\w.$]+$")
+
+
+def _authn_middleware_names(text: str) -> set:
+    """Local names that resolve to authentication middleware."""
+    names = set()
+    for name, rhs in _MW_BINDING.findall(text or ""):
+        if _AUTHN_NAME.search(name) or _AUTHN_NAME.search(rhs):
+            names.add(name)
+    return names
+
+
+def _route_path_pattern(path: str) -> str:
+    """Match a normalized path against the source literal, tolerating `:id` vs `{id}` params."""
+    parts = []
+    for segment in (path or "").split("/"):
+        if segment.startswith("{") and segment.endswith("}"):
+            parts.append(r"(?::\w+|\{\w+\})")
+        else:
+            parts.append(re.escape(segment))
+    return "/".join(parts) + r"/?"
+
+
+def route_middleware_guarded(text: str, method: str, path: str) -> bool:
+    """True when THIS route's registration passes an authentication middleware argument.
+
+    Per-route by construction: the arguments between the path literal and the final handler are
+    read for this registration only. Every registration of the same method+path must be guarded —
+    one protected copy cannot vouch for an unprotected twin.
+    """
+    if not (text and method and path):
+        return False
+    names = _authn_middleware_names(text)
+    registration = re.compile(
+        r"\b[\w.]+\.(?:" + re.escape(method.lower()) + r")\s*\(\s*['\"]" + _route_path_pattern(path) + r"['\"]",
+        re.I)
+    found = False
+    for match in registration.finditer(text):
+        found = True
+        end = expression_end(text, text.index("(", match.start()), closing=")")
+        args = text[match.end():end]
+        pieces = [piece.strip() for piece in args.split(",")]
+        # Drop the trailing handler: only the middleware slots before it can be a guard.
+        middlewares = [piece for piece in pieces[:-1] if piece and _IDENTIFIER.match(piece)]
+        if not any(name in names or _AUTHN_NAME.search(name.split(".")[-1])
+                   for name in middlewares):
+            return False
+    return found
+
+
+def _spec_handler(ctx: RepoContext, spec: Path, endpoint: dict) -> tuple:
+    """→ (implementing_file | "", declares_security | None, function_name) for one spec operation.
+
+    The operation map is parsed once per spec and cached on the context. A miss returns
+    ("", None, ""), which the caller must treat as UNANALYSED — never as unguarded.
+    """
+    if endpoint.get('source') == 'connexion-registration':
+        # Exact registered document evidence, never the informational partial YAML walk.
+        operation_id = endpoint.get('operation_id')
+        if (not isinstance(operation_id, str)
+                or not re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+', operation_id)):
+            return '', None, ''
+        from .. import openapi as _openapi
+        resolved = _openapi.resolve_operation_file(operation_id, [ctx.rel(path) for path in ctx.code_files])
+        return (str(ctx.root / resolved) if resolved else '', None,
+                operation_id.split('.')[-1])
+    cache = getattr(ctx, "_spec_operation_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            ctx._spec_operation_cache = cache
+        except Exception:
+            pass
+    key = str(spec)
+    if key not in cache:
+        from .. import openapi as _openapi
+        try:
+            cache[key] = _openapi.operation_map(spec, context=ctx)
+        except Exception:
+            cache[key] = {}
+    operations = cache[key]
+    if not operations:
+        return "", None, ""
+    entry = operations.get((endpoint.get("path", ""), str(endpoint.get("method", "")).upper()))
+    if entry is None:
+        return "", None, ""
+    resolved = ""
+    if entry.get("operation_id"):
+        from .. import openapi as _openapi
+        try:
+            resolved = _openapi.resolve_operation_file(
+                entry["operation_id"], [ctx.rel(p) for p in ctx.code_files])
+        except Exception:
+            resolved = ""
+    function_name = entry["operation_id"].replace("/", ".").split(".")[-1] if entry.get("operation_id") else ""
+    return ((str(ctx.root / resolved) if resolved else ""), entry.get("declares_security"), function_name)
+
+
+
+class _ServiceContext:
+    """A view of the existing reader, not another filesystem walk or read policy."""
+    def __init__(self, context, service, inventory):
+        self.context, self.service = context, service
+        self.code_files = [path for path in context.code_files
+                           if service_for(inventory, context.rel(path)).get("id") == service["id"]]
+        self.service_scoped = True
+
+    def __getattr__(self, name):
+        return getattr(self.context, name)
+
+    def text(self, path):
+        return without_comments(self.context.text(path), Path(path).suffix.lower())
+
+    def iter_code(self):
+        for path in self.code_files:
+            yield path, self.rel(path), self.text(path)
+
+    def manifest(self, name):
+        prefix = "" if self.service["root"] == "." else self.service["root"] + "/"
+        return self.context.manifest(prefix + name)
+
+
+def _fastify_covers(text, endpoint, frameworks):
+    # A hook is scoped to its Fastify instance and registration order. An unrelated
+    # app, framework or file cannot inherit it from a matching helper name.
+    if set(frameworks) - {"fastify"}:
+        return False
+    hooks = []
+    for hook in re.finditer(r"\b(\w+)\.addHook\s*\(", text):
+        if not FASTIFY_HOOK_AUTH.match(text, hook.start() + len(hook[1]) + 1):
+            continue
+        scope = _lexical_scope(text, hook.start())
+        if scope is None:
+            continue
+        hooks.append((hook[1], hook.start(), scope))
+    route = re.compile(r"\b(\w+)\." + re.escape(str(endpoint.get("method", "")).lower())
+                       + r"\s*\(\s*['\"]" + re.escape(endpoint.get("path", "")) + r"['\"]")
+    candidates = list(route.finditer(text))
+    # A route row may aggregate multiple registrations of one path. Every visible
+    # candidate needs coverage; one protected child cannot bless an unguarded twin.
+    return bool(candidates) and all(any(receiver == match[1] and offset < match.start()
+                                       and scope == _lexical_scope(text, match.start())
+                                       for receiver, offset, scope in hooks) for match in candidates)
+
+
+def _lexical_scope(text, position):
+    """Conservative delimiter scope, not JavaScript name or Fastify plugin resolution."""
+    stack, quote, escaped = [], None, False
+    for offset, char in enumerate(text[:position]):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in "\"'`":
+            quote = char
+        elif char in "([{":
+            stack.append((char, offset))
+        elif char in ")]}":
+            if not stack or stack[-1][0] != {")": "(", "]": "[", "}": "{"}[char]:
+                return None
+            stack.pop()
+    return None if quote else tuple(stack)
+
+
+def _without_hooks(text):
+    masked = list(text)
+    for hook in re.finditer(r"\b\w+\.addHook\s*\(", text):
+        end = expression_end(text, hook.end() - 1, closing=")")
+        masked[hook.start():end] = ["\n" if char == "\n" else " " for char in text[hook.start():end]]
+    return "".join(masked)
 
 WRITE_VERBS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -39,6 +280,9 @@ GUARD = re.compile(
     r"withAuth|getServerSession|getToken\s*\(|verifyToken|authMiddleware|@UseGuards|"
     r"@Roles\b|Depends\s*\(\s*(?:get_current_user|oauth2_scheme|require_)|Security\s*\(|"
     r"PermissionRequired|LoginRequired|passport\.authenticate|"
+    # Clerk's self-rejecting guard: v5 `auth().protect()`, v6 `await auth.protect()` (#188, hardened).
+    # The bare imported `auth` binding only — `session.auth.protect(` / `protectOther(` do not credit.
+    r"(?<![\w$.])auth\s*(?:\(\s*\))?\s*\.\s*protect\s*\(|"
     # `.use(authMw)` OR `.use('/prefix', authMw)` — the path-first form (Express-5 `router.use('/Users',
     # scimAuth)`) was uncredited, a real-repo FP on SCIM routes.
     r"\.use\s*\(\s*(?:['\"][^'\"]*['\"]\s*,\s*)?[\w.]*(?:[Aa]uth|[Vv]erifyToken|[Rr]equire|[Gg]uard|jwt)\w*", re.I)
@@ -48,7 +292,14 @@ GUARD = re.compile(
 # NOT credit (that over-credit hid a real Next.js app's unauthenticated /api/auth/seed backdoor).
 INLINE_AUTHN = re.compile(
     r"await\s+auth\s*\(\s*\)|getServerSession\s*\(|getToken\s*\(|\bauth\s*\(\)\s*;|"
-    r"currentUser\s*\(|requireSession\s*\(|await\s+getSession\s*\(", re.I)
+    r"currentUser\s*\(|requireSession\s*\(|await\s+getSession\s*\(|"
+    # Supabase `supabase.auth.getUser()` (#188, hardened). Scoped to the `.auth.` namespace: a bare
+    # `getUser(` would credit `db.getUser(id); if (!user) return 403` — a record lookup — as authn.
+    r"\.auth\.getUser\s*\(|"
+    # A *validator* call naming a credential — `token_validator(request.headers.get(...))` is how
+    # a connexion/Flask app authenticates without a decorator. Still only credited alongside an
+    # AUTHN_REJECT, so calling a validator and ignoring its verdict does NOT count as a guard.
+    r"\b\w*(?:token|auth|session|jwt)\w*valid\w*\s*\(|\bvalid\w*_?(?:token|auth|session|jwt)\w*\s*\(", re.I)
 AUTHN_REJECT = re.compile(
     r"\b401\b|Unauthorized|status:\s*40[13]\b|\.status\(\s*40[13]|redirect\([^)]*(?:login|signin|auth)"
     r"|throw\s+new\s+\w*(?:Auth|Unauthorized|Forbidden)|NextResponse\.redirect", re.I)
@@ -136,6 +387,42 @@ AUTH_CONTEXT = re.compile(
     r"require(?:Auth|Admin|Role|Permission)|isAdmin|authoriz|getToken\s*\(|getServerSession|"
     r"req\.auth\b|currentUser|jwt\.(?:decode|verify)|decodeJwt", re.I)
 
+
+def _unsafe_decoder_sites(text: str, rel: str, suffix: str) -> list[dict]:
+    """Keep decoder/auth relationships within executable lexical scope.
+
+    A naming signal remains a review lead, not proven token dataflow. Literal
+    error messages and sibling guard definitions cannot establish that signal.
+    """
+    code = without_comments(text, suffix)
+    if not UNSAFE_DECODER.search(code):
+        return []
+    scopes = js_functions(code)
+
+    def enclosing(position):
+        candidates = [scope for scope in scopes if scope["start"] <= position < scope["end"]]
+        return min(candidates, key=lambda scope: scope["end"] - scope["start"]) if candidates else None
+
+    auth_scopes = set()
+    for match in AUTH_CONTEXT.finditer(code):
+        if not in_literal(code, match.start()):
+            scope = enclosing(match.start())
+            auth_scopes.add(scope["start"] if scope else -1)
+    sites = []
+    for match in UNSAFE_DECODER.finditer(code):
+        if in_literal(code, match.start()):
+            continue
+        scope = enclosing(match.start())
+        if scope and match.start() < scope["body_start"]:
+            continue  # declaration, not a call
+        if (scope["start"] if scope else -1) not in auth_scopes:
+            continue
+        sites.append({"file": rel, "decoder": match[1],
+                      "line": code.count("\n", 0, match.start()) + 1,
+                      "guard": scope.get("name", "") if scope else "",
+                      "control_scope": "same lexical function; token flow unverified"})
+    return sites
+
 # --- Router-mount auth (the dominant Express monorepo false-positive, validated on a real LLM-agent monorepo)
 # Auth is frequently applied at the MOUNT, not in the handler: `app.use('/api/x', apiAuth, ...,
 # createApiRouter(db))`. The handler files (routes/feature/*.ts) then carry no in-file guard, so the
@@ -175,8 +462,8 @@ CUSTOM_GUARD = re.compile(
 _IMPORT_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 NEXT_ROUTE = re.compile(r"(?:^|/)route\.[cm]?[jt]sx?$|(?:^|/)api/.*\.[cm]?[jt]sx?$", re.I)
 
-# --- Path-scoped STANDALONE guard mount (the other dominant Express pattern, real-repo FP: the WU
-# real backends flagged 116 + 36 guarded routes as missing-auth). Auth is applied to a PREFIX on
+# --- Path-scoped STANDALONE guard mount (the other dominant Express pattern, real-repo FP: two
+# field-report backends flagged 116 + 36 guarded routes as missing-auth). Auth is applied to a PREFIX on
 # its OWN statement, and routers are mounted on that prefix in LATER statements:
 #     app.use('/api', requireAuth);          // guard mount — no router factory
 #     app.use('/api', conversationRoutes);   // router INSTANCE — no auth arg
@@ -375,8 +662,12 @@ def _parse_next_middleware(ctx: RepoContext) -> dict:
         txt = ctx.manifest(cand)
         if not txt:
             continue
-        matchers = re.findall(r"matcher\s*:\s*\[([^\]]*)\]", txt)
-        patterns = re.findall(r"['\"]([^'\"]+)['\"]", matchers[0]) if matchers else []
+        matchers = re.findall(r"matcher\s*:\s*(?:\[([^\]]*)\]|(['\"][^'\"]+['\"]))", txt)
+        if matchers:
+            raw_matcher = matchers[0][0] or matchers[0][1]
+            patterns = re.findall(r"['\"]([^'\"]+)['\"]", raw_matcher)
+        else:
+            patterns = []
         roles = [m for grp in ROLE.findall(txt) for m in grp if m]
         return {"present": True, "file": cand, "matchers": patterns,
                 "is_auth": bool(MW_AUTH.search(txt)), "role_checks": roles}
@@ -384,11 +675,21 @@ def _parse_next_middleware(ctx: RepoContext) -> dict:
 
 
 def _matcher_covers(path: str, matchers: list) -> bool:
+    norm_path = path or "/"
+    stripped_path = norm_path.lstrip("/")
     for m in matchers:
+        neg = re.search(r"\(\?!([^)]+)\)", m)
+        if neg:
+            excluded = [alt.strip("^$/") for alt in neg.group(1).split("|") if alt.strip()]
+            if any(alt and (stripped_path == alt or stripped_path.startswith(alt + "/"))
+                   for alt in excluded if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", alt)):
+                continue
+            if ".*" in m or ".+" in m:
+                return True
         base = m.split(":")[0].split("(")[0].rstrip("/*")
-        if base and path.startswith(base):
+        if base and (norm_path == base or norm_path.startswith(base + "/")):
             return True
-        if m.startswith("/(") or m == "/:path*":
+        if m == "/:path*" or m == "/(.*)" or (m.startswith("/(") and not neg):
             return True
     return False
 
@@ -410,6 +711,47 @@ class AuthzExtractor(Extractor):
 
     def extract(self, ctx: RepoContext, facts: dict) -> dict:
         endpoints = (facts.get("routes") or {}).get("endpoints", [])
+        inventory = (facts.get("stack") or getattr(ctx, "stack", {})).get("service_inventory", [])
+        if inventory and not getattr(ctx, "service_scoped", False):
+            results = []
+            for service in inventory:
+                own_endpoints = [endpoint for endpoint in endpoints
+                                 if service_for(inventory, ctx.rel(Path(endpoint["code_path"])) if endpoint.get("code_path") else "").get("id") == service["id"]]
+                scoped = _ServiceContext(ctx, service, inventory)
+                result = self.extract(scoped, {"routes": {"endpoints": own_endpoints}, "stack": service})
+                for row in result["endpoint_guards"]:
+                    row["service_id"] = service["id"]
+                results.append((service, result))
+            first = results[0][1]
+            combined = dict(first)
+            for key in ("mount_authed_factories", "roles_detected",
+                        "write_endpoints_without_visible_guard", "unverified_signature_routes"):
+                seen_vals: list = []
+                seen_keys: set = set()
+                for _service, result in results:
+                    for item in result[key]:
+                        item_key = repr(item) if isinstance(item, dict) else item
+                        if item_key not in seen_keys:
+                            seen_keys.add(item_key)
+                            seen_vals.append(item)
+                            if len(seen_vals) >= 200:
+                                break
+                    if len(seen_vals) >= 200:
+                        break
+                combined[key] = seen_vals
+            for key in ("endpoint_guards", "unsafe_auth_decoders"):
+                combined[key] = [row for _service, result in results for row in result[key]]
+            for key in ("global_auth_middleware", "mount_auth_detected"):
+                combined[key] = any(result[key] for _service, result in results)
+            combined["mount_covered_files"] = sum(result["mount_covered_files"] for _service, result in results)
+            combined["guard_summary"] = {key: sum(result["guard_summary"][key] for _service, result in results)
+                                         for key in first["guard_summary"]}
+            combined["endpoint_guards_truncated"] = sum(result["endpoint_guards_truncated"] for _service, result in results) + max(0, len(combined["endpoint_guards"]) - _MAX_ENDPOINT_GUARDS)
+            combined["endpoint_guards"] = combined["endpoint_guards"][:_MAX_ENDPOINT_GUARDS]
+            combined["service_controls"] = [{"service_id": service["id"], "global_auth_middleware": result["global_auth_middleware"],
+                                              "next_middleware": result["next_middleware"]} for service, result in results]
+            combined["note"] = "Authorization hints are scoped to the nearest service manifest. Hook inheritance across files or ambiguous framework instances remains unverified."
+            return combined
         mw = _parse_next_middleware(ctx)
         mw_auth = mw.get("is_auth", False)
 
@@ -447,60 +789,144 @@ class AuthzExtractor(Extractor):
         global_auth = (mw_auth or mount_detected or fastify_global_auth
                        or any(GLOBAL_AUTH.search(t) for _p, _r, t in ctx.iter_code()))
         roles: set = set(mw.get("role_checks", []))
+        # Spring Security (#241): built once per repository on the UNSCOPED reader, because a shared
+        # security module's chain applies to the services that depend on it.
+        spring = None
+        if any(Path(str(e.get("code_path", ""))).suffix.lower() in JVM_SUFFIXES for e in endpoints):
+            root_ctx = getattr(ctx, "context", ctx)
+            spring = getattr(root_ctx, "_spring_security", None)
+            if spring is None:
+                spring = SpringSecurity(root_ctx)
+                try:
+                    root_ctx._spring_security = spring
+                except AttributeError:
+                    pass
         protected = no_guard = unknown = 0
         no_guard_writes, egs = [], []
+        fastapi_by_file = {}
+        connexion_by_file = {}
 
         for e in endpoints:
             cp = e.get("code_path", "")
-            text = ctx.text(Path(cp)) if cp else ""
+            # A spec-first app has its OpenAPI document promoted to the route list, so `cp` is the
+            # SPEC, not a handler. Looking for `requireAuth`/`@login_required` inside YAML always
+            # fails, which reported every route as unguarded. Resolve the operation to the code that
+            # implements it; failing that, use the contract's own `security:`; failing both, leave
+            # the route UNANALYSED — a file we never read cannot be said to lack a guard.
+            spec_security, operation_fn = None, ""
+            connexion = e.get('source') == 'connexion-registration'
+            if connexion:
+                cp, _declared_security, operation_fn = _spec_handler(ctx, Path(e['spec_path']),
+                    dict(e, path=e.get('contract_path', '')))
+            elif cp and _is_spec_derived(str(cp).replace("\\", "/")):
+                resolved, spec_security, operation_fn = _spec_handler(ctx, Path(cp), e)
+                if resolved:
+                    cp = resolved
+            raw_text = ctx.text(Path(cp)) if cp else ""
+            text = (without_comments(raw_text, Path(cp).suffix.lower())
+                    if raw_text and not getattr(ctx, "service_scoped", False)
+                    else raw_text)
+            # Narrow to the named operation when the spec identified one: nine operations can share
+            # a file and disagree about auth, and crediting the file would clear the unguarded ones.
+            scoped = operation_body(text, operation_fn, Path(cp).suffix.lower()) if operation_fn and not connexion else ""
+            if connexion:
+                from .connexion_routes import operation_bodies
+                if cp not in connexion_by_file:
+                    connexion_by_file[cp] = operation_bodies(text) if Path(cp).suffix == '.py' else {}
+                text = scoped = connexion_by_file[cp].get(operation_fn, '')
+            guard_text = _without_hooks(scoped or text)
             _collect_roles(text, roles)
             relcp = ctx.rel(Path(cp)) if cp else ""
+            fastapi = None
+            technology = str(e.get('technology', '')).lower()
+            if Path(cp).suffix.lower() == '.py' and (not technology or 'fastapi' in technology):
+                if relcp not in fastapi_by_file:
+                    fastapi_by_file[relcp] = fastapi_guards(text)
+                analysis = fastapi_by_file[relcp]
+                if analysis is not None:
+                    fastapi = analysis['routes'].get((e.get('method'), e.get('path')), analysis['unknown'])
             # a matcher only counts as a guard when the middleware actually does auth — a
             # non-auth middleware.ts (i18n/headers) must NOT mark routes protected. Mount coverage,
             # the project's custom auth helper, and a one-hop delegated guard also count.
-            guarded = (bool(text and (GUARD.search(text) or CUSTOM_GUARD.search(text)
-                                      or PREHANDLER_AUTH.search(text) or SECRET_BEARER_GUARD.search(text)
-                                      or (INLINE_AUTHN.search(text) and AUTHN_REJECT.search(text))))
-                       or (alias_call is not None and bool(text) and bool(alias_call.search(text)))
-                       or fastify_global_auth
+            local_guard = bool(guard_text and (GUARD.search(guard_text) or CUSTOM_GUARD.search(guard_text)
+                                      or PREHANDLER_AUTH.search(guard_text) or SECRET_BEARER_GUARD.search(guard_text)
+                                      or (INLINE_AUTHN.search(guard_text) and AUTHN_REJECT.search(guard_text))))
+            guarded = (local_guard
+                       or (alias_call is not None and bool(guard_text) and bool(alias_call.search(guard_text)))
+                       or _fastify_covers(text, e, (facts.get("stack") or {}).get("frameworks", []))
                        or (relcp and relcp in mount_covered)
                        or (mw_auth and _matcher_covers(e.get("path", ""), mw.get("matchers", [])))
-                       or _imported_guard(relcp, text))
+                       or _imported_guard(relcp, text)
+                       # Express per-route middleware, scoped to THIS registration.
+                       or route_middleware_guarded(text, e.get("method", ""), e.get("path", "")))
+            spring_row = spring.route(relcp, e.get("method", ""), e.get("path", "")) if spring and relcp else None
+            if spring_row and spring_row["guarded"]:
+                guarded = True
+            if fastapi is not None:
+                # Dependency names/imports or an enforcing sibling never guard
+                # this endpoint. Unsupported composition remains explicitly unverified.
+                guarded = fastapi['guarded']
+            if connexion:
+                guarded = local_guard  # registration files/Next mounts/security declarations cannot guard this operation
+            trpc = e.get('source') == 'trpc-registration'
+            if trpc:
+                guarded = e.get('trpc_guarded') is True  # exact procedure chain, never names or sibling/file guards
+            # The contract's declaration stands in when no implementing file was located: an
+            # operation carrying `security:` is guarded by the only evidence that exists. It is
+            # never used to REFUTE code analysis — if we read a handler, that reading wins.
+            analyzed = bool(text)
+            if spec_security is not None and not analyzed:
+                guarded, analyzed = bool(spec_security), True
             egs.append({"method": e.get("method"), "path": e.get("path"), "code_path": relcp,
-                        "guarded": bool(guarded), "analyzed": bool(text),
+                        "guarded": bool(guarded), "analyzed": analyzed,
+                        "unverified_controls": ([fastapi['reason']] if fastapi and fastapi['reason'] else [])
+                            + (["Connexion operation handler is unresolved; registration is not authorization evidence"]
+                               if connexion and not text else [])
+                            + (["tRPC middleware/context identity and runtime composition require verification"] if trpc else [])
+                            + (["Fastify hook presence does not establish this route's instance/registration scope"]
+                               if fastify_global_auth and not guarded else []),
                         "public_hint": bool(PUBLIC_HINT.search(e.get("path", "")))})
+            if e.get("central_auth_note") and not guarded:
+                # #250: a Mule listener is usually protected by API Manager policies that live outside
+                # the repository, so a missing in-code guard is an unverified lead, never HIGH.
+                egs[-1].update(central_auth_unresolved=True, central_auth_note=e["central_auth_note"])
+            if spring_row:
+                row = egs[-1]
+                row["unverified_controls"] += [] if guarded else spring_row["unverified"]
+                if spring_row["evidence"]:
+                    row["guard_evidence"] = spring_row["evidence"][:3]
+                if spring_row.get("public_rule") and not guarded:
+                    row["public_rule"] = spring_row["public_rule"]
+                if spring_row.get("central_unresolved") and not guarded:
+                    row["central_auth_unresolved"] = True
             if guarded:
                 protected += 1
-            elif not text:
+            elif not analyzed:
                 unknown += 1
             else:
                 no_guard += 1
                 if e.get("method") in WRITE_VERBS and not PUBLIC_HINT.search(e.get("path", "")):
                     no_guard_writes.append(f"{e['method']} {e['path']}  ({relcp or '?'})")
 
-        # F5: files that make an auth decision AND call an unsafe/unverified decoder
+        # F5: executable auth context and decoder call in the same lexical scope.
         unsafe_decoders = []
         for _p, rel, text in ctx.iter_code():
-            if AUTH_CONTEXT.search(text):
-                for dec in sorted(set(UNSAFE_DECODER.findall(text))):
-                    unsafe_decoders.append({"file": rel, "decoder": dec})
+            unsafe_decoders.extend(_unsafe_decoder_sites(text, rel, _p.suffix))
 
-        # A guard DEFINED in a file that also calls an unsafe/unverified decoder authenticates via
-        # an unverified decode. Routes that call such a guard are the static "at-risk" set for the
-        # forged-token bypass class — the dynamic probe confirms which actually fall, but this points
-        # at them even with NO live target (turns the F5 hypothesis into named routes).
+        # Only the guard containing the decoder supplies an at-risk route hint.
+        # Sibling guards do not inherit the signal; actual token trust still needs
+        # dataflow review or a bound dynamic observation.
         unverified_routes: list = []
         unsafe_files = {ud["file"] for ud in unsafe_decoders}
         if unsafe_files:
-            guard_def = re.compile(r"(?:export\s+)?(?:async\s+)?(?:function|const)\s+"
-                                   r"(require\w+|ensure\w+|\w*[Aa]uth\w*|verify\w+)\b")
-            unsafe_guards = set()
-            for _p, rel, text in ctx.iter_code():
-                if rel in unsafe_files:
-                    unsafe_guards.update(g for g in guard_def.findall(text) if len(g) >= 5)
+            unsafe_guards = {row["guard"] for row in unsafe_decoders
+                             if re.fullmatch(r"require\w+|ensure\w+|\w*[Aa]uth\w*|verify\w+", row["guard"])
+                             and len(row["guard"]) >= 5}
             if unsafe_guards:
                 call = re.compile(r"\b(?:" + "|".join(re.escape(g) for g in sorted(unsafe_guards)) + r")\s*\(")
                 for e in endpoints:
+                    if e.get('source') == 'connexion-registration':
+                        continue  # registration-file decoder names are not operation evidence
                     cp = e.get("code_path", "")
                     t = ctx.text(Path(cp)) if cp else ""
                     if t and call.search(t):

@@ -14,13 +14,15 @@ dependency-confusion-shaped names (the public-org allowlist is inherently incomp
 signals that would actually confirm a hallucinated/typosquatted package (registry resolution, a shipped
 known-hallucinated-name list, Levenshtein-to-top-N) are DEFERRED behind an opt-in `--network` step: this
 extractor makes ZERO network calls in the default pass (`facts['dependencies']['network']['ran']` is
-always False here). No new pip dependency; stdlib json/re only.
+always False here). No new pip dependency; stdlib only.
 """
 
 from __future__ import annotations
 
+import configparser
 import json
 import re
+from urllib.parse import urlsplit
 
 from .base import Extractor, RepoContext
 
@@ -65,6 +67,123 @@ def _npm_unpinned(spec: str) -> bool:
     return True                              # github user/repo shorthand, url, etc. → unpinned
 
 
+def _parse_npm_json_locks(lock_texts: list) -> tuple[set, set]:
+    """Parse package-lock.json/npm-shrinkwrap.json ONCE -> (installed_names, publicly_resolved_names)."""
+    installed: set = set()
+    resolved_once: set = set()
+    for text in lock_texts:
+        try:
+            data = json.loads(text)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        pkgs = data.get("packages")
+        if isinstance(pkgs, dict):
+            for path, meta in pkgs.items():
+                if path.startswith("node_modules/"):
+                    installed.add(path.rsplit("node_modules/", 1)[-1])
+                if isinstance(meta, dict) and meta.get("resolved") and meta.get("integrity"):
+                    name = meta.get("name") or (path.split("node_modules/")[-1] if "node_modules/" in path else "")
+                    if name:
+                        resolved_once.add(name)
+        deps = data.get("dependencies")
+        if isinstance(deps, dict):
+            installed.update(deps.keys())
+            for name, meta in deps.items():
+                if isinstance(meta, dict) and meta.get("resolved") and meta.get("integrity"):
+                    resolved_once.add(name)
+    return installed, resolved_once
+
+
+def _npm_resolved_publicly(lock_texts: list) -> set:
+    return _parse_npm_json_locks(lock_texts)[1]
+
+
+def _npmrc_private_scopes(ctx: RepoContext) -> set:
+    """@scope:registry= bindings in repo-local .npmrc / .yarnrc.yml.
+
+    If the operator already told npm a scope resolves elsewhere, querying npmjs for it contradicts
+    their own configuration and discloses an internal namespace to a third party."""
+    out: set = set()
+    for rel in (".npmrc", ".yarnrc.yml", ".yarnrc"):
+        text = ctx.text(ctx.root / rel)
+        if not text:
+            continue
+        for m in re.finditer(r"(?m)^\s*@([\w.-]+):registry\s*=", text):
+            out.add(m.group(1).lower())
+        if rel == ".yarnrc.yml":
+            in_scopes = False
+            scopes_indent = 0
+            key_indent = None
+            for line in text.splitlines():
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                indent = len(line) - len(line.lstrip())
+                stripped = line.strip()
+                if not in_scopes:
+                    if re.fullmatch(r"npmScopes\s*:", stripped):
+                        in_scopes = True
+                        scopes_indent = indent
+                        key_indent = None
+                    continue
+                if indent <= scopes_indent:
+                    in_scopes = False
+                    if re.fullmatch(r"npmScopes\s*:", stripped):
+                        in_scopes = True
+                        scopes_indent = indent
+                        key_indent = None
+                    continue
+                if key_indent is None:
+                    key_indent = indent
+                if indent == key_indent:
+                    m = re.match(r"['\"]?@?([\w.-]+)['\"]?\s*:", stripped)
+                    if m:
+                        out.add(m.group(1).lower())
+    return out
+
+
+def _pip_private_index(ctx: RepoContext) -> str:
+    """Any private or unknown pip index suppresses public package-name queries."""
+    for rel in ("pip.conf", ".pip/pip.conf", "pip.ini"):
+        text = ctx.text(ctx.root / rel)
+        if not text:
+            if any(rel in losses for losses in (ctx.unreadable, ctx.oversized, ctx.byte_budget_exceeded)):
+                return "private-or-unknown-index:unreadable"
+            continue
+        config = configparser.ConfigParser(interpolation=None)
+        try:
+            config.read_string(text)
+        except configparser.Error:
+            return "private-or-unknown-index:unknown"
+        entries = list(config.defaults().items())
+        for section in config.sections():
+            entries.extend(config.items(section, raw=True))
+        for name, configured in entries:
+            name = name.lower().replace("_", "-")
+            if name.startswith("--"):
+                name = name[2:]
+            if name not in {"index-url", "extra-index-url"}:
+                continue
+            values = configured.split()
+            if not values or (name == "index-url" and len(values) != 1):
+                return "private-or-unknown-index:unknown"
+            for value in values:
+                try:
+                    parsed = urlsplit(value)
+                    host = (parsed.hostname or "").lower()
+                    if (parsed.scheme == "https" and host == "pypi.org" and parsed.port in (None, 443)
+                            and parsed.username is None and parsed.password is None
+                            and not parsed.query and not parsed.fragment and parsed.path.rstrip("/") in ("", "/simple")):
+                        continue
+                    # Never retain userinfo, query, fragment, path, or a raw parsing-error fallback.
+                    safe_host = host if re.fullmatch(r"[a-z0-9.-]{1,253}", host) else "unknown"
+                except ValueError:
+                    safe_host = "unknown"
+                return "private-or-unknown-index:" + safe_host
+    return ""
+
+
 def _npm_installed(texts: list) -> set:
     """Set of INSTALLED package names from package-lock.json/npm-shrinkwrap.json — the `node_modules/*`
     keys (lockfileVersion 2/3) and the top-level `dependencies` tree (v1). Deliberately EXCLUDES the
@@ -99,6 +218,16 @@ class DependenciesExtractor(Extractor):
         lockfiles_present: list = []
         ecosystems: set = set()
         manifests = 0
+        # Every registry-resolvable dependency, for the OPT-IN existence check (see registry.py).
+        # Collected offline and always: the check itself is opt-in, this inventory is not.
+        declarations: list = []
+        # Names this repository PUBLISHES itself, plus scopes bound to a private registry by
+        # repo-local config. Subtracted BEFORE any request. Measured: without this the naive check
+        # had a 100% false-positive rate (1 of 1) on a private monorepo package, and sending that
+        # name to npmjs was itself a disclosure of an internal package name.
+        local_names: set = set()
+        private_scopes: set = set()
+        resolved_once: set = set()   # names a lockfile proves once resolved publicly
 
         # ---- npm ----
         for mf in ctx.glob("**/package.json", 120):
@@ -113,15 +242,22 @@ class DependenciesExtractor(Extractor):
             json_lock_texts: list = []
             for lname in _NPM_LOCKFILES:
                 lp = mf.parent / lname
-                if lp.is_file():
+                if ctx.exists(lp):
                     has_lock = True
                     lockfiles_present.append(ctx.rel(lp))
                     if lname in _NPM_JSON_LOCKS:
-                        json_lock_texts.append(ctx.text(lp))
-            installed = _npm_installed(json_lock_texts)
+                        lock_txt = ctx.text(lp)
+                        if lock_txt:
+                            json_lock_texts.append(lock_txt)
+            installed, lock_resolved = _parse_npm_json_locks(json_lock_texts)
             can_drift = bool(json_lock_texts)
             if not isinstance(data, dict):
                 continue
+
+            own = data.get("name")
+            if isinstance(own, str) and own.strip():
+                local_names.add(own.strip())
+            resolved_once |= lock_resolved
 
             scripts = data.get("scripts") or {}
             if isinstance(scripts, dict):
@@ -137,12 +273,18 @@ class DependenciesExtractor(Extractor):
                                       "to a committed local file, or remove the lifecycle hook."})
 
             deps = {}
+            decl_block = {}
             for block in ("dependencies", "optionalDependencies"):
                 d = data.get(block)
                 if isinstance(d, dict):
                     deps.update(d)
+                    for pkg_name in d:
+                        decl_block[pkg_name] = block
             for name, spec in deps.items():
+                src_block = decl_block.get(name, "dependencies")
                 spec = str(spec)
+                if not spec.startswith(_NPM_INTENTIONAL) and not spec.startswith(("git", "http", "file", "link")):
+                    declarations.append({"ecosystem": "npm", "name": name, "spec": spec, "file": rel})
                 if _npm_unpinned(spec):
                     reason = "floating/unpinned version"
                     if has_lock:
@@ -161,9 +303,15 @@ class DependenciesExtractor(Extractor):
                     findings.append({
                         "kind": "lockfile-drift", "attack_class": "lockfile-drift",
                         "severity": "LOW", "confidence": "LOW", "file": rel,
-                        "detail": f"`{name}` is declared in {block} but does not appear in the lockfile — the "
+                        "detail": f"`{name}` is declared in {src_block} but does not appear in the lockfile — the "
                                   "manifest and lockfile have drifted, so `npm install` may resolve a version "
                                   "nobody reviewed. Regenerate the lockfile and commit it as a reviewable diff."})
+
+        # Repo-local registry configuration: if the operator already told npm or pip that a scope
+        # or index is private, sending those names to the public registry contradicts their own
+        # config — and leaks an internal namespace to a third party.
+        private_scopes |= _npmrc_private_scopes(ctx)
+        pip_private = _pip_private_index(ctx)
 
         # ---- pip ----
         pip_manifests = (ctx.glob("**/requirements*.txt", 80) + ctx.glob("**/pyproject.toml", 40)
@@ -174,16 +322,23 @@ class DependenciesExtractor(Extractor):
             ecosystems.add("pip")
             for lname in ("poetry.lock", "Pipfile.lock"):
                 lp = mf.parent / lname
-                if lp.is_file():
+                if ctx.exists(lp):
                     lockfiles_present.append(ctx.rel(lp))
+            if mf.name == "pyproject.toml":
+                own = re.search(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']', ctx.text(mf))
+                if own:
+                    local_names.add(own.group(1).strip())
             if mf.name.startswith("requirements") and mf.suffix == ".txt":
                 for raw in ctx.text(mf).splitlines():
                     line = raw.split("#", 1)[0].strip()
-                    if not line or line.startswith(("-", "git+", "http")):
-                        continue
-                    if "==" in line or "@" in line:
-                        continue                       # pinned (== or @ url/hash)
+                    if not line or line.startswith(("-", "git+", "http")) or "@" in line:
+                        continue                       # flags, direct VCS/URL refs (PEP 508 name @ url), or hashes
                     m = _PIP_LINE.match(line)
+                    if m:
+                        declarations.append({"ecosystem": "pip", "name": m.group(1),
+                                             "spec": (m.group(2) or "").strip() or "*", "file": rel})
+                    if "==" in line:
+                        continue                       # pinned (==)
                     if m and re.search(r"[<>~*!]|^[A-Za-z0-9._-]+$", (m.group(2) or "").strip() or m.group(1)):
                         unpinned.append({"file": rel, "name": m.group(1), "spec": (m.group(2) or "").strip() or "*",
                                          "reason": "unpinned pip requirement (no == pin)"})
@@ -199,7 +354,13 @@ class DependenciesExtractor(Extractor):
             "unpinned": unpinned[:200],                # ADVISORY — not routed to the ledger
             "confusion_candidates": confusion[:100],   # ADVISORY — not routed to the ledger
             "counts": counts,
+            # Offline inputs for the OPT-IN existence check. Present always; the check is not.
+            "declarations": declarations[:2000],
+            "local_names": sorted(local_names),
+            "private_scopes": sorted(private_scopes),
+            "private_index": pip_private,
+            "resolved_once": sorted(resolved_once)[:4000],
             "network": {"ran": False,
-                        "note": "registry resolution / known-hallucinated-name list / typosquat distance are "
-                                "deferred behind an opt-in --network step; the default pass is fully offline."},
+                        "note": "registry resolution is deferred behind an opt-in --network step; the default "
+                                "pass is fully offline and makes ZERO network calls."},
         }

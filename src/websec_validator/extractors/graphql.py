@@ -16,9 +16,26 @@ SCHEMA_CODE = re.compile(
     r"makeExecutableSchema|buildSchema|new ApolloServer|createYoga|type-graphql|"
     r"@Resolver|@ObjectType|gql`|type\s+Query\b|type\s+Mutation\b|strawberry\.|"
     r"graphene\.|ariadne|mercurius", re.I)
-INTROSPECTION_ON = re.compile(r"introspection\s*:\s*true")
-INTROSPECTION_OFF = re.compile(r"introspection\s*:\s*false|NoSchemaIntrospection|NoIntrospection")
-PLAYGROUND = re.compile(r"playground\s*:\s*true|graphiql\s*:\s*true|LandingPageGraphQLPlayground|LandingPageLocalDefault")
+# Python kwargs (`GraphQLView.as_view(..., graphiql=True, introspection=False)`) as well as JS object
+# keys (#181, hardened). The `=` (kwarg) forms need a word start: `disable_introspection=False` means
+# introspection is ON and must not read as disabled (nor `=True` as enabled). App-specific class names are deliberately
+# NOT markers: DVGA's IntrospectionMiddleware / DepthProtectionMiddleware / CostProtectionMiddleware
+# all `return next(...)` when the server is not hardened (its seeded default), and the introspection
+# one only blocks `__schema` — crediting them erased DVGA's reviewed corpus truth (introspection on,
+# no depth limit).
+INTROSPECTION_ON = re.compile(r"introspection\s*:\s*(?:true|True)|(?<![\w$])introspection\s*=\s*(?:true|True)")
+INTROSPECTION_OFF = re.compile(r"introspection\s*:\s*(?:false|False)\b|(?<![\w$])introspection\s*=\s*(?:false|False)\b"
+                               r"|NoSchemaIntrospection|NoIntrospection")
+PLAYGROUND = re.compile(r"playground\s*[:=]\s*(?:true|True)|graphiql\s*[:=]\s*(?:true|True)"
+                        r"|LandingPageGraphQLPlayground|LandingPageLocalDefault")
+# Field suggestions ("Did you mean …?") leak field names even with introspection disabled, so a
+# schema can be rebuilt by brute force (#201, hardened). Only anchored, real controls count:
+# graphql-armor blocks suggestions by default (its umbrella package or the dedicated plugin), and an
+# explicit `…suggestions…=True|true` flag. `max_errors` and a bare option NAME are not evidence — a
+# `disable_field_suggestions=False` would otherwise read as disabled.
+FIELD_SUGGESTIONS_OFF = re.compile(
+    r"graphql-armor|blockFieldSuggestions?\b"
+    r"|(?:disable|hide|block|no)_?field_?suggestions?\s*[:=]\s*(?:true|True)\b", re.I)
 LIMITING = re.compile(r"graphql-depth-limit|depthLimit|costAnalysis|graphql-cost-analysis|"
                       r"createComplexityLimitRule|query-complexity|graphql-armor")
 
@@ -51,6 +68,7 @@ class GraphQLExtractor(Extractor):
                      if "graphql" in e.get("path", "").lower()]
 
         introspection, playground, limiting, code_hit = "unknown", False, False, False
+        field_suggestions_disabled = False
         appsync, aws_directives = False, False
         appsync_introspection_off = appsync_limiting = False
         schema_texts = []          # (rel, text) for SDL files — parsed for Subscription authz
@@ -75,6 +93,8 @@ class GraphQLExtractor(Extractor):
                     playground = True
                 if LIMITING.search(text):
                     limiting = True
+            if FIELD_SUGGESTIONS_OFF.search(text):
+                field_suggestions_disabled = True
 
         managed = appsync or aws_directives
         if not ({"graphql", "apollo-graphql"} & frameworks) and not schema_files and not endpoints \
@@ -117,6 +137,14 @@ class GraphQLExtractor(Extractor):
                 findings.append({"severity": "MEDIUM", "issue": "no query depth/complexity limiting detected",
                                  "attack_class": "graphql",
                                  "detail": "alias/deep-query DoS — add depth+cost limits (e.g. graphql-armor)"})
+            # Only when introspection is DISABLED: that is the bypass the finding is about. With
+            # introspection on the schema is already public and this would be noise on every app.
+            if introspection == "disabled" and not field_suggestions_disabled:
+                findings.append({"severity": "LOW", "issue": "field suggestions not disabled (introspection bypass)",
+                                 "attack_class": "graphql",
+                                 "detail": "with introspection off, 'Did you mean …?' errors still leak field names, "
+                                           "so the schema can be brute-forced — block suggestions in production "
+                                           "(e.g. graphql-armor's blockFieldSuggestions)"})
 
         return {"present": True,
                 "appsync": managed,

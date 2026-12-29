@@ -13,6 +13,7 @@ from collections import Counter
 from pathlib import Path
 
 from .base import Extractor, RepoContext
+from .syntax import direct_call, expression_end, in_literal, js_functions, split_arguments, without_comments
 
 WEBHOOK_PATH = re.compile(r"webhook|/hook|/callback|/inbound", re.I)
 # A STRONG webhook path (explicit /webhook(s) or a provider webhook route) is unambiguous — flag it on
@@ -73,7 +74,15 @@ ENTITLEMENT_VERIFY = re.compile(
     r"|activate_?licen[sc]e|licen[sc]e_?key|\bentitlement|subscriptions?/|/customers?/"
     r"|checkout/sessions|has_?active_?subscription|is_?subscribed|verify_?subscription", re.I)
 # The grant keys on a truthy success/valid/activated flag …
-GRANT_ON_SUCCESS = re.compile(r"\.success\b|\.valid\b|\.activated\b|\.meta\.valid\b|['\"]valid['\"]\s*:", re.I)
+# … except an INBOUND request/form-validation flag (`req.body.valid`, `form.valid`, `schema.valid`),
+# which is not a provider verdict (#186, hardened). Only request-side objects are excluded: `data`,
+# `res`, `response`, `result`, `payload`, `body` (a parsed provider reply) and `meta` carry the
+# canonical Lemon Squeezy / Keygen / Gumroad verdict and must still fire.
+GRANT_ON_SUCCESS = re.compile(
+    r"(?<!\bform)(?<!\bschema)(?<!\binput)(?<!\breq)"
+    r"(?<!\breq\.body)(?<!\brequest\.body)(?<!\breq\.query)(?<!\brequest\.query)"
+    r"(?<!\breq\.params)(?<!\brequest\.params)(?<!\breq\.headers)(?<!\brequest\.headers)"
+    r"(?:\.success\b|\.valid\b|\.activated\b|\.meta\.valid\b|['\"]valid['\"]\s*:)", re.I)
 # … but a SOUND check ALSO inspects revocation/validity state. PROVIDER-AGNOSTIC concept vocabulary
 # (refund / chargeback / dispute / cancel / expire / revoke / suspend / a status compared to
 # active|paid), matched as CODE — a property access, a quoted key/value, or a *_at/status field —
@@ -155,6 +164,136 @@ RATE_PER_PRINCIPAL = re.compile(r"keyGenerator[\s\S]{0,70}?(?:user|sub|principal
 SECRET_FETCH = re.compile(
     r"(?:getSecretValue|getSecret|accessSecretVersion|GetSecretValueCommand|getParameter|GetParameterCommand"
     r"|read_secret|kv\.get|getSecretString)\s*\(\s*\{?[^)]*?['\"]([^'\"]+)['\"]", re.I)
+# A key spelled as an explicit RELATIVE/HOME/file-URL path is a local file read, not a secret-manager
+# key (#186, hardened). File EXTENSIONS alone are not evidence: AWS Secrets Manager / SSM and Vault
+# names legally contain `.json`/`.pem` (`prod/firebase-adminsdk.json`), so those stay counted.
+_LOCAL_FILE_KEY = re.compile(r"^(?:\.{1,2}[/\\]|~[/\\]|file:)")
+
+
+def _webhook_scope(source: str, endpoint: dict) -> dict | None:
+    """Resolve an ordinary inline route callback, or a unique exported method.
+
+    Middleware/delegated/typed routes not represented here remain unverified.
+    No control from another route or function is borrowed for an unknown handler.
+    """
+    scopes = js_functions(source)
+    method = str(endpoint.get("method", "")).lower()
+    path = str(endpoint.get("path", ""))
+    candidates = []
+    route = re.compile(r"\." + re.escape(method) + r"\s*\(\s*(['\"])" + re.escape(path) + r"\1\s*,")
+    for match in route.finditer(source):
+        if in_literal(source, match.start()):
+            continue
+        opening = source.find("(", match.start())
+        end = expression_end(source, opening, closing=")")
+        inside = [scope for scope in scopes if match.end() <= scope["start"] < scope["end"] < end]
+        if inside:
+            outer = min(inside, key=lambda scope: scope["start"])
+            if not source[match.end():outer["start"]].strip():
+                candidates.append(outer)
+    if not candidates:
+        candidates = [scope for scope in scopes if scope["name"] == method.upper()
+                      and re.search(r"\bexport\s+(?:async\s+)?$", source[max(0, scope["start"]-30):scope["start"]])]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _webhook_verified(scope: dict, source: str) -> bool:
+    if not scope["params"] or not scope["simple_params"]:
+        return False
+    request = scope["params"][0]
+    body = scope["body"].strip()
+    if js_functions(body) or re.search(r"\b(?:try|catch)\b", body):
+        return False  # caught verification errors or nested bindings are uncertain
+    request_data = re.escape(request) + r"\.(?:body|rawBody)"
+    def request_written(tail):
+        writes = re.finditer(r"\b" + re.escape(request)
+                             + r"(?:\s*\.\s*[\w$]+|\s*\[[^\]\r\n]{1,100}\])*\s*(?:=(?!=)|\+=|-=|\+\+|--)", tail)
+        return (any(not in_literal(tail, item.start()) for item in writes)
+                or bool(re.search(r"\bObject\.assign\(\s*" + re.escape(request) + r"\b|\bdelete\s+"
+                                  + re.escape(request) + r"\b", tail)))
+    # Stripe's constructor throws before the handler can process an unsigned
+    # event. Merely reading a header or calling an arbitrary verify helper does not.
+    match = re.match(r"(?:const|let)\s+([\w$]+)\s*=\s*stripe\.webhooks\.constructEvent\s*\(", body)
+    if match:
+        opening = body.find("(", match.start())
+        end = expression_end(body, opening, closing=")")
+        arguments = split_arguments(body[opening+1:end-1])
+        if (len(arguments) == 3 and re.fullmatch(request_data, arguments[0])
+                and re.fullmatch(re.escape(request) + r"\.headers\[['\"]stripe-signature['\"]\]", arguments[1])
+                and re.fullmatch(r"[\w$]+(?:\.[\w$]+)*", arguments[2])
+                and arguments[2].split(".")[0] != request
+                and not re.search(r"\b(?:function|class)\s+stripe\b|\bstripe(?:\.[\w$]+)*\s*=(?!=)", source)
+                and not request_written(body[end:])):
+            return True
+    # Preserve the existing direct HMAC + rejecting status idiom. This checks
+    # signature enforcement only; timing-safe comparison is a separate review.
+    hmac = re.match(r"const\s+([\w$]+)\s*=\s*crypto\.createHmac\(\s*['\"]sha256['\"]\s*,\s*([\w$.]+)\s*\)"
+                    r"\.update\(\s*" + request_data + r"\s*\)\.digest\(\s*['\"]hex['\"]\s*\)\s*;", body)
+    if hmac and hmac[2].split(".")[0] != request and len(scope["params"]) > 1:
+        # The historical Node require idiom is supported, but a locally replaced
+        # crypto object/method or hoisted fake implementation is not a primitive.
+        bindings = re.sub(r"\bconst\s+crypto\s*=\s*require\(\s*['\"](?:node:)?crypto['\"]\s*\)\s*;", "", source)
+        if (re.search(r"\bfunction\s+require\b|\brequire\s*=(?!=)", source)
+                or not direct_call("crypto.createHmac('sha256'," + hmac[2] + ")", r"crypto\.createHmac", program=bindings)):
+            return False
+        tail = body[hmac.end():].lstrip()
+        reject = (r"if\s*\(\s*" + re.escape(hmac[1]) + r"\s*!==\s*" + re.escape(request)
+                  + r"\.headers\[['\"][\w-]*signature['\"]\]\s*\)\s*(?:\{\s*)?return\s+"
+                  + re.escape(scope["params"][1]) + r"\.status\(\s*(?:400|401|403)\s*\)\.(?:end|send)\(\s*\)\s*;")
+        return bool(re.match(reject, tail)) and not request_written(tail)
+    return False
+
+
+# JVM webhook verification (#247): an HMAC over the body (`Mac.getInstance("HmacSHA256")` +
+# `doFinal`, commons-codec `HmacUtils`, Guava `Hashing.hmacSha256`) plus a comparison, reached from
+# the handler with the signature header, and a rejecting branch. One hop into an injected
+# verifier/service class is followed; anything further stays a lead.
+_JVM_HMAC = re.compile(r"Mac\s*\.\s*getInstance\s*\(\s*\"Hmac(?:SHA(?:1|224|256|384|512)|MD5)\"|\bHmacUtils\b"
+                       r"|Hashing\s*\.\s*hmacSha(?:1|256|512)\s*\(|\bHmacAlgorithms\.")
+_JVM_COMPARE = re.compile(r"MessageDigest\s*\.\s*isEqual\s*\(|\bconstantTimeEquals\s*\(|Arrays\s*\.\s*equals\s*\(|\.equals\s*\(")
+_JVM_REJECT = re.compile(r"\b(?:status\s*\(\s*(?:40[013])|HttpStatus\s*\.\s*(?:UNAUTHORIZED|FORBIDDEN|BAD_REQUEST)"
+                         r"|throw\s+new\s+\w+|ResponseEntity\s*\.\s*(?:badRequest|status)\s*\(|sendError\s*\(\s*40[013])")
+_SIGNATURE_HEADER = re.compile(r"@RequestHeader\s*\(\s*(?:(?:value|name)\s*=\s*)?\"([^\"]*(?:signature|sig|hmac|token)[^\"]*)\"[^)]*\)"
+                               r"\s*(?:final\s+)?[\w<>\[\]]+\s+(\w+)", re.I)
+
+
+def _jvm_webhook_verified(ctx, rel: str, source: str, endpoint: dict) -> str | None:
+    from . import jvm
+    rows = jvm.handler_for(jvm.handlers(source), endpoint.get("method", ""), endpoint.get("path", ""))
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    header = _SIGNATURE_HEADER.search(row["signature"])
+    names = [header[2]] if header else re.findall(
+        r"(\w+)\s*=\s*\w+\s*\.\s*getHeader\s*\(\s*\"[^\"]*signature[^\"]*\"", row["body"], re.I)
+    if not names:
+        return None
+    body = row["body"]
+    if not _JVM_REJECT.search(body):
+        return None
+    masked_body = jvm.mask_literals(body)
+    for name in names:
+        # Every call whose own argument list holds the signature value (calls may nest: `if (!v.verify(b, s))`).
+        for call in re.finditer(r"(?:\b(\w+)\s*\.\s*)?\b(\w+)\s*\(", masked_body):
+            close = jvm.balanced_end(masked_body, call.end() - 1)
+            if not re.search(r"\b" + re.escape(name) + r"\b", masked_body[call.end():close - 1]):
+                continue
+            receiver, method = call[1], call[2]
+            if method in ("if", "while", "return", "for", "switch", "catch"):
+                continue
+            if receiver in (None, "this"):
+                if _JVM_HMAC.search(source) and _JVM_COMPARE.search(source):
+                    return f"{rel}: HMAC computed and compared in {method}()"
+                continue
+            field = re.search(r"\b([A-Z]\w*)(?:<[^>]*>)?\s+" + re.escape(receiver) + r"\s*[;=),]", source)
+            if not field:
+                continue
+            for path in ctx.code_files:
+                if path.stem == field[1] and path.suffix.lower() in jvm.JVM_SUFFIXES:
+                    other = without_comments(ctx.text(path), path.suffix.lower())
+                    if _JVM_HMAC.search(other) and _JVM_COMPARE.search(other):
+                        return f"{ctx.rel(path)}: {field[1]}.{method}() computes and compares the HMAC"
+    return None
 
 
 class IntegrationsExtractor(Extractor):
@@ -173,12 +312,17 @@ class IntegrationsExtractor(Extractor):
             text = ctx.text(Path(cp)) if cp else ""
             if not text:
                 continue                                     # unanalyzable — don't guess it's unsigned
-            if OAUTH_CALLBACK.search(text) or WEBHOOK_MGMT.search(text):
+            source = without_comments(text, Path(cp).suffix)
+            scope = _webhook_scope(source, e)
+            handler = scope["body"] if scope else ""
+            if handler and (OAUTH_CALLBACK.search(handler) or WEBHOOK_MGMT.search(handler)):
                 continue                                     # OAuth callback / mgmt CRUD — not a signed receiver
-            if not WEBHOOK_STRONG.search(e.get("path", "")) and not WEBHOOK_RECEIVER.search(text):
+            if not WEBHOOK_STRONG.search(e.get("path", "")) and not WEBHOOK_RECEIVER.search(handler):
                 continue                                     # WEAK webhook path + no receiver evidence → not a webhook
-            if SIG_VERIFY.search(text) or VERIFY_HELPER_CALL.search(text):
-                continue                                     # verifies inline OR via an imported helper
+            if scope and _webhook_verified(scope, source):
+                continue
+            if Path(cp).suffix.lower() in (".java", ".kt") and _jvm_webhook_verified(ctx, ctx.rel(Path(cp)), source, e):
+                continue
             unverified.append(f"{e['method']} {e['path']}  ({ctx.rel(Path(cp)) if cp else '?'})")
 
         # #5 outbound-action endpoints + #6 redundant secret fetches + entitlement-trust (one code walk)
@@ -202,7 +346,7 @@ class IntegrationsExtractor(Extractor):
                                      "attack_class": "entitlement-revocation-bypass", "file": rel,
                                      "detail": f"{rel} grants access on a truthy license/subscription result "
                                                "(success/valid/activated) but never inspects REVOCATION state "
-                                               "(refunded / chargebacked / disputed / cancelled / expired / a "
+                                               "(refunded / chargebacked / disputed / canceled / expired / a "
                                                "status compared to active). Most providers still report the "
                                                "license as valid after a refund or chargeback, so buy → use → "
                                                "refund/chargeback → keep access works indefinitely. Inspect the "
@@ -239,7 +383,8 @@ class IntegrationsExtractor(Extractor):
                                      "detail": f"{rel} sends outbound messages behind a rate-limiter with no visible "
                                                "per-principal key — if keyed on IP only it's bypassed via proxy pools / "
                                                "IPv6 rotation. Add a per-authenticated-principal limit dimension."})
-            dup = sorted({k for k, n in Counter(i.strip() for i in SECRET_FETCH.findall(text)).items() if n >= 2})
+            keys = (i.strip() for i in SECRET_FETCH.findall(text))
+            dup = sorted({k for k, n in Counter(k for k in keys if not _LOCAL_FILE_KEY.match(k)).items() if n >= 2})
             if dup:
                 findings.append({"severity": "LOW", "confidence": "LOW", "kind": "redundant-secret-fetch",
                                  "attack_class": "redundant-secret-fetch", "file": rel,

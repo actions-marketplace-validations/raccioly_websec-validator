@@ -1,0 +1,353 @@
+{
+  "$schema": "https://raccioly.github.io/docguard/schemas/docguard-specs.schema.json",
+  "schemaVersion": 2,
+  "specs": [
+    {
+      "specId": "websec.calibration-honesty-structural-coverage",
+      "path": "specs/002-calibration-honesty-and-structural-coverage/spec.md",
+      "reviewed": {
+        "lifecycle": {
+          "approval": "approved",
+          "delivery": "in_progress",
+          "context": "current",
+          "retirementReason": null,
+          "storage": "working_tree",
+          "persistenceModel": null
+        },
+        "relations": {
+          "extends": [],
+          "duplicates": [],
+          "conflictsWith": [],
+          "supersedes": [],
+          "supersededBy": []
+        },
+        "scope": {
+          "canonicalDocs": []
+        },
+        "reconciliation": {
+          "lastReviewedRevision": null,
+          "outcomes": []
+        }
+      },
+      "intent": {
+        "requirements": [
+          "websec.calibration-honesty-structural-coverage#FR-007",
+          "websec.calibration-honesty-structural-coverage#FR-008",
+          "websec.calibration-honesty-structural-coverage#FR-009",
+          "websec.calibration-honesty-structural-coverage#FR-010",
+          "websec.calibration-honesty-structural-coverage#FR-011",
+          "websec.calibration-honesty-structural-coverage#FR-012",
+          "websec.calibration-honesty-structural-coverage#FR-013",
+          "websec.calibration-honesty-structural-coverage#FR-014",
+          "websec.calibration-honesty-structural-coverage#SC-005",
+          "websec.calibration-honesty-structural-coverage#SC-006",
+          "websec.calibration-honesty-structural-coverage#SC-007",
+          "websec.calibration-honesty-structural-coverage#SC-008",
+          "websec.calibration-honesty-structural-coverage#SC-009"
+        ]
+      },
+      "observed": {
+        "artifacts": [
+          {
+            "path": "specs/002-calibration-honesty-and-structural-coverage/spec.md",
+            "digest": "sha256:24b39800b90f9595e392c7741042d4a72a246ac0de3e6d61462666690fdbd2cb"
+          }
+        ],
+        "taskCompletion": {
+          "checked": 0,
+          "total": 0
+        },
+        "implementationEvidence": [],
+        "testEvidence": [
+          {
+            "requirementId": "FR-007",
+            "file": "tests/test_unanalyzed_coverage.py",
+            "line": 110
+          },
+          {
+            "requirementId": "FR-008",
+            "file": "tests/test_unanalyzed_coverage.py",
+            "line": 60
+          },
+          {
+            "requirementId": "FR-009",
+            "file": "tests/test_calibration_review.py",
+            "line": 64
+          },
+          {
+            "requirementId": "FR-009",
+            "file": "tests/test_unanalyzed_cli.py",
+            "line": 152
+          },
+          {
+            "requirementId": "FR-010",
+            "file": "tests/test_calibration_review.py",
+            "line": 122
+          },
+          {
+            "requirementId": "FR-010",
+            "file": "tests/test_calibration_review.py",
+            "line": 255
+          },
+          {
+            "requirementId": "FR-011",
+            "file": "tests/test_calibration_scoring.py",
+            "line": 43
+          },
+          {
+            "requirementId": "FR-011",
+            "file": "tests/test_retained_calibration.py",
+            "line": 26
+          },
+          {
+            "requirementId": "FR-011",
+            "file": "tests/test_retained_calibration.py",
+            "line": 35
+          },
+          {
+            "requirementId": "FR-011",
+            "file": "tests/test_retained_calibration.py",
+            "line": 77
+          },
+          {
+            "requirementId": "FR-012",
+            "file": "tests/test_triage.py",
+            "line": 32
+          },
+          {
+            "requirementId": "FR-012",
+            "file": "tests/test_unanalyzed_coverage.py",
+            "line": 134
+          },
+          {
+            "requirementId": "FR-013",
+            "file": "tests/test_unanalyzed_cli.py",
+            "line": 56
+          },
+          {
+            "requirementId": "FR-014",
+            "file": "tests/test_runtime_dependencies.py",
+            "line": 27
+          },
+          {
+            "requirementId": "FR-014",
+            "file": "tests/test_runtime_dependencies.py",
+            "line": 33
+          },
+          {
+            "requirementId": "SC-005",
+            "file": "tests/test_unanalyzed_coverage.py",
+            "line": 172
+          },
+          {
+            "requirementId": "SC-006",
+            "file": "tests/test_feedback_calibration_loop.py",
+            "line": 70
+          },
+          {
+            "requirementId": "SC-006",
+            "file": "tests/test_feedback_calibration_loop.py",
+            "line": 94
+          },
+          {
+            "requirementId": "SC-006",
+            "file": "tests/test_feedback_calibration_loop.py",
+            "line": 115
+          },
+          {
+            "requirementId": "SC-007",
+            "file": "tests/test_calibration_review.py",
+            "line": 197
+          },
+          {
+            "requirementId": "SC-008",
+            "file": "tests/test_calibration_scoring.py",
+            "line": 87
+          },
+          {
+            "requirementId": "SC-009",
+            "file": "tests/test_triage.py",
+            "line": 153
+          },
+          {
+            "requirementId": "SC-009",
+            "file": "tests/test_unanalyzed_coverage.py",
+            "line": 214
+          }
+        ]
+      }
+    },
+    {
+      "specId": "websec.continuous-security-improvement",
+      "path": "specs/001-continuous-security-improvement/spec.md",
+      "reviewed": {
+        "lifecycle": {
+          "approval": "approved",
+          "delivery": "in_progress",
+          "context": "current",
+          "retirementReason": null,
+          "storage": "working_tree",
+          "persistenceModel": null
+        },
+        "relations": {
+          "extends": [],
+          "duplicates": [],
+          "conflictsWith": [],
+          "supersedes": [],
+          "supersededBy": []
+        },
+        "scope": {
+          "canonicalDocs": []
+        },
+        "reconciliation": {
+          "lastReviewedRevision": null,
+          "outcomes": []
+        }
+      },
+      "intent": {
+        "requirements": [
+          "websec.continuous-security-improvement#FR-001",
+          "websec.continuous-security-improvement#FR-002",
+          "websec.continuous-security-improvement#FR-003",
+          "websec.continuous-security-improvement#FR-004",
+          "websec.continuous-security-improvement#FR-005",
+          "websec.continuous-security-improvement#FR-006",
+          "websec.continuous-security-improvement#SC-001",
+          "websec.continuous-security-improvement#SC-002",
+          "websec.continuous-security-improvement#SC-003",
+          "websec.continuous-security-improvement#SC-004"
+        ]
+      },
+      "observed": {
+        "artifacts": [
+          {
+            "path": "specs/001-continuous-security-improvement/spec.md",
+            "digest": "sha256:e4a81731dae2dab3d602e7d773be4a3e4442578da04644103d20b92f0b2c86f2"
+          },
+          {
+            "path": "specs/001-continuous-security-improvement/plan.md",
+            "digest": "sha256:aaaf28a87445542c59462129d4b2d6e6df8e028217f05b6ddb4e1dcacc766c80"
+          },
+          {
+            "path": "specs/001-continuous-security-improvement/tasks.md",
+            "digest": "sha256:5671f56eed1edfad7f4058de806d43e25d3f765c19a46a0b50f17857d6298c68"
+          }
+        ],
+        "taskCompletion": {
+          "checked": 34,
+          "total": 35
+        },
+        "implementationEvidence": [
+          {
+            "requirementId": "FR-001",
+            "file": "src/websec_validator/extractors/base.py",
+            "line": 394
+          },
+          {
+            "requirementId": "FR-004",
+            "file": "src/websec_validator/repairs.py",
+            "line": 88
+          },
+          {
+            "requirementId": "FR-005",
+            "file": "src/websec_validator/hooks.py",
+            "line": 59
+          },
+          {
+            "requirementId": "FR-006",
+            "file": ".github/scripts/release_prepare.py",
+            "line": 54
+          }
+        ],
+        "testEvidence": [
+          {
+            "requirementId": "FR-001",
+            "file": "tests/test_read_boundary.py",
+            "line": 45
+          },
+          {
+            "requirementId": "FR-001",
+            "file": "tests/test_read_boundary.py",
+            "line": 144
+          },
+          {
+            "requirementId": "FR-001",
+            "file": "tests/test_runtime_dependencies.py",
+            "line": 28
+          },
+          {
+            "requirementId": "FR-001",
+            "file": "tests/test_runtime_dependencies.py",
+            "line": 34
+          },
+          {
+            "requirementId": "FR-002",
+            "file": "tests/test_python_uploads.py",
+            "line": 26
+          },
+          {
+            "requirementId": "FR-002",
+            "file": "tests/test_trpc_routes.py",
+            "line": 31
+          },
+          {
+            "requirementId": "FR-004",
+            "file": "tests/test_lifecycle.py",
+            "line": 83
+          },
+          {
+            "requirementId": "FR-004",
+            "file": "tests/test_lifecycle.py",
+            "line": 269
+          },
+          {
+            "requirementId": "FR-004",
+            "file": "tests/test_lifecycle.py",
+            "line": 284
+          },
+          {
+            "requirementId": "FR-005",
+            "file": "tests/test_container_contracts.py",
+            "line": 17
+          },
+          {
+            "requirementId": "FR-005",
+            "file": "tests/test_precommit_lifecycle.py",
+            "line": 16
+          },
+          {
+            "requirementId": "FR-006",
+            "file": ".github/scripts/test_release.py",
+            "line": 75
+          },
+          {
+            "requirementId": "FR-006",
+            "file": ".github/scripts/test_release.py",
+            "line": 100
+          },
+          {
+            "requirementId": "FR-006",
+            "file": ".github/scripts/test_test_floor.py",
+            "line": 134
+          },
+          {
+            "requirementId": "FR-006",
+            "file": ".github/scripts/test_test_floor.py",
+            "line": 144
+          },
+          {
+            "requirementId": "SC-001",
+            "file": ".github/scripts/test_test_floor.py",
+            "line": 135
+          },
+          {
+            "requirementId": "SC-001",
+            "file": ".github/scripts/test_test_floor.py",
+            "line": 145
+          }
+        ]
+      }
+    }
+  ],
+  "tombstones": []
+}

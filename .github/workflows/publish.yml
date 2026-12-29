@@ -3,7 +3,7 @@ name: Publish to PyPI
 # Publishes on a version tag (e.g. v0.2.0). Uses PyPI Trusted Publishing (OIDC) —
 # no API token is stored in the repo. One-time setup on PyPI: add a trusted
 # publisher for owner=raccioly, repo=websec-validator, workflow=publish.yml,
-# environment=pypi. See the "Releasing" section in README.md.
+# environment=pypi. See docs/guides/ci-cd.md and release workflows.
 
 on:
   push:
@@ -16,9 +16,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
 
@@ -55,7 +56,7 @@ jobs:
           test -f "$RUNNER_TEMP/smoke/latest/AGENT-BRIEFING.md" || { echo "::error::websec run produced no AGENT-BRIEFING.md"; exit 1; }
           echo "wheel installs, reports $GOT, ships calibration, and runs ✓"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1 (node24; v5/v6 were still node20)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.1 (node24; v5/v6 were still node20)
         with:
           name: dist
           path: dist/
@@ -63,12 +64,13 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: pypi          # configure this environment name in the PyPI trusted publisher
     permissions:
       id-token: write          # OIDC — this is what authenticates to PyPI, no token needed
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1 (node24; v5 was node20)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.1 (node24; v5 was node20)
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b  # release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1

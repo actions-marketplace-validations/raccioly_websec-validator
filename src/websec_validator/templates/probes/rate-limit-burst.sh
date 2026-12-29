@@ -15,21 +15,22 @@
 #      AUTH_LIMIT (default 10), LOGIN_PATH, HEALTH_PATH.
 # Usage:  TARGET=http://localhost:3000 bash rate-limit-burst.sh
 set -uo pipefail
+source "$(dirname "$0")/_lib.bash" || exit 2
 ctx="$(dirname "$0")/probe-context.json"
-BASE="${TARGET:-$(python3 -c "import json;print(json.load(open('$ctx'))['target_base_url'])" 2>/dev/null)}"
+BASE="${TARGET:-$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["target_base_url"])' "$ctx" 2>/dev/null)}"
 if [ -z "${BASE:-}" ] || [ "${BASE#FILL}" != "$BASE" ]; then
   echo "Set TARGET=http://host:port (or fill target_base_url in probe-context.json)"; exit 2
 fi
 BASE="${BASE%/}"
 
 # Login path: explicit override → the POST .../login from probe-context → a sane default.
-LOGIN_PATH="${LOGIN_PATH:-$(python3 -c "
-import json
-c = json.load(open('$ctx'))
-eps = c.get('auth', {}).get('login_endpoints', []) + c.get('endpoints', {}).get('auth_endpoints', [])
-cand = [e.split(' ', 1)[1] for e in eps if e.upper().startswith('POST ') and 'login' in e.lower()]
-print(cand[0] if cand else '/api/auth/login')
-" 2>/dev/null)}"
+LOGIN_PATH="${LOGIN_PATH:-$(python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))
+eps = c.get("auth", {}).get("login_endpoints", []) + c.get("endpoints", {}).get("auth_endpoints", [])
+cand = [e.split(" ", 1)[1] for e in eps if e.upper().startswith("POST ") and "login" in e.lower()]
+print(cand[0] if cand else "/api/auth/login")
+' "$ctx" 2>/dev/null)}"
 LOGIN_PATH="${LOGIN_PATH:-/api/auth/login}"
 HEALTH_PATH="${HEALTH_PATH:-/api/health}"
 LIMIT="${AUTH_LIMIT:-10}"
@@ -54,7 +55,7 @@ fi
 echo
 
 echo "=== Test 2: general limiter — 200 GET $HEALTH_PATH in ~10s ==="
-codes=$(seq 1 200 | xargs -n1 -P20 -I{} curl -s -o /dev/null -w '%{http_code}\n' "$BASE$HEALTH_PATH" --max-time 15)
+codes=$(seq 1 200 | xargs -n1 -P20 -I{} python3 "$WEBSEC_PROBE_DIR/_lib.py" --curl -s -o /dev/null -w '%{http_code}\n' "$BASE$HEALTH_PATH" --max-time 15)
 n429=$(printf '%s\n' "$codes" | grep -c '^429$' || true)
 n200=$(printf '%s\n' "$codes" | grep -c '^200$' || true)
 echo "  200: $n200 · 429: $n429"
@@ -87,4 +88,4 @@ else
 fi
 echo
 echo "=== summary: $fails failure(s) ==="
-exit "$fails"
+exit $((fails > 0 ? 1 : 0))

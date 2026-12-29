@@ -25,7 +25,33 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .base import SKIP_DIRS, Extractor, RepoContext, is_test_file, path_in_skip_dir
+from .base import SKIP_DIRS, Extractor, RepoContext, is_script_file, is_test_file, path_in_skip_dir, role_path
+from .profiles import service_for
+from .django_urls import analyze as analyze_django_urls
+from .connexion_routes import analyze as analyze_connexion
+from .syntax import without_comments
+from .trpc_routes import analyze as analyze_trpc
+
+
+def _route_key(ctx, row: dict) -> tuple:
+    service = service_for(getattr(ctx, "stack", {}).get("service_inventory", []),
+                          _route_source(ctx, row.get("code_path", "")))
+    return (service.get("id", "."), row["method"], row["path"])
+
+
+def _route_source(ctx, value: str) -> str:
+    if not value:
+        return ""
+    path = Path(value)
+    relative = ctx.rel(path)
+    if Path(relative).is_absolute():
+        # macOS /var and /private/var can spell the same authorized root. This is
+        # path normalization only; the shared reader still enforces containment.
+        try:
+            relative = path.relative_to(ctx.root.resolve()).as_posix()
+        except ValueError:
+            pass
+    return relative.replace("\\", "/")
 
 # Noir is a subprocess that scans the raw tree — it does NOT know the walker's SKIP_DIRS,
 # so without this it grinds through (and emits routes from) build output (.next, cdk.out,
@@ -58,7 +84,7 @@ def _is_fixture_route(code_path: str, root=None) -> bool:
             p = Path(p).resolve().relative_to(Path(root).resolve()).as_posix()
         except (ValueError, OSError):
             return False       # outside the root → fail open, keep as product route
-    return bool(is_test_file(p) or _FIXTURE_DIR.search(p))
+    return bool(is_test_file(p) or _FIXTURE_DIR.search(role_path(p)))
 EXCLUDE_GLOBS = "*.test.ts,*.test.tsx,*.spec.ts,*.test.js,*.spec.js,*_test.go,*_test.py,test_*.py,*.stories.tsx"
 
 # param-name heuristics → attack class
@@ -140,9 +166,9 @@ def _looks_nonserver_route(code_path: str, ctx) -> bool:
         return True                                  # _redirects / public/ / *.toml — hosting config
     if is_client_file(rel):
         return True                                  # .tsx/.jsx / components / 'use client'
-    p = _P(code_path)
+    p = _P(code_path) if _P(code_path).is_absolute() else ctx.root / code_path
     try:
-        text = ctx.text(p) if p.exists() else ""
+        text = ctx.text(p) if ctx.exists(p) else ""
     except Exception:
         text = ""
     # a file that makes OUTBOUND client calls, defines NO server route, and imports NO server framework
@@ -165,9 +191,24 @@ def _is_noise(path: str) -> bool:
     return bool(ASSET_GLOB.search(path))   # static-asset glob route (/*.png)
 
 
-def _noir_scan(root: Path, extra_excludes: list | None = None) -> list | None:
-    """Run Noir → list of endpoint dicts, or None if Noir unavailable/failed."""
+NOIR_TIMEOUT = 300
+
+
+def _first_line(text: str) -> str:
+    return next((line.strip() for line in (text or "").splitlines() if line.strip()), "")[:200]
+
+
+def _noir_scan(root: Path, extra_excludes: list | None = None, status: dict | None = None) -> list | None:
+    """Run Noir → list of endpoint dicts, or None if Noir is absent or failed.
+
+    `status`, when given, is filled with {"state": "ok" | "absent" | "failed", "reason": str}. An
+    absent Noir and a broken one (crash, timeout, unreadable output) both fall back to the regex
+    pass, but only the first should tell the operator to install Noir; the second must say WHY the
+    installed engine produced nothing. Note the temp file always exists (it is created before Noir
+    runs), so an EMPTY file is how a crashed Noir used to read as "noir (0 routes)"."""
+    status = status if status is not None else {}
     if not shutil.which("noir"):
+        status.update(state="absent", reason="")
         return None
     excl = ",".join([EXCLUDE_GLOBS, _NOIR_SKIP_GLOBS] + (list(extra_excludes) if extra_excludes else []))
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
@@ -176,12 +217,28 @@ def _noir_scan(root: Path, extra_excludes: list | None = None) -> list | None:
         proc = subprocess.run(
             ["noir", "scan", str(root), "-f", "json", "-o", str(out),
              "--exclude-path", excl, "--no-log", "--no-color"],
-            capture_output=True, text=True, timeout=300)
-        if not out.exists():
+            capture_output=True, text=True, timeout=NOIR_TIMEOUT, stdin=subprocess.DEVNULL)
+        from .base import read_artifact
+        raw = read_artifact(out) if out.exists() else ""
+        if not raw.strip():
+            if proc.returncode != 0:
+                detail = _first_line(proc.stderr) or _first_line(proc.stdout) or "no output"
+                status.update(state="failed", reason=f"exit {proc.returncode}: {detail}")
+                return None
+            status.update(state="ok", reason="")
+            return []
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            status.update(state="failed", reason=f"exit {proc.returncode}: output was not valid JSON")
             return None
-        data = json.loads(out.read_text() or "{}")
+        status.update(state="ok", reason="")
         return data.get("endpoints", []) if isinstance(data, dict) else (data or [])
-    except Exception:
+    except subprocess.TimeoutExpired:
+        status.update(state="failed", reason=f"timed out after {NOIR_TIMEOUT}s")
+        return None
+    except Exception as error:
+        status.update(state="failed", reason=f"could not run: {error}"[:200])
         return None
     finally:
         try:
@@ -273,11 +330,53 @@ _RAW_SERVER_SIG = re.compile(
     r"\bBun\.serve\s*\(|"                                 # Bun.serve({...})
     r"\bBaseHTTPRequestHandler\b|"                        # python http.server
     r"\b(?:HTTPServer|ThreadingHTTPServer)\s*\(", re.I)   # python http.server bind
-_RAW_METHOD_JS = re.compile(r"\breq(?:uest)?\.method\s*(?:===?|==)\s*['\"]([A-Za-z]+)['\"]")
+# `!==` counts too: `if (req.method !== 'GET') return 405` names the one method the handler serves.
+_RAW_METHOD_JS = re.compile(r"\breq(?:uest)?\.method\s*(?:!==?|===?)\s*['\"]([A-Za-z]+)['\"]")
 _RAW_METHOD_PY = re.compile(r"\bdef\s+do_([A-Z]+)\s*\(")   # BaseHTTPRequestHandler do_GET/do_POST/...
 _RAW_PATH = re.compile(
     r"(?:req(?:uest)?\.url|pathname|\.path|url)\s*(?:===?|==|\.startsWith\s*\()\s*['\"](/[^'\"]*)['\"]"
     r"|\bcase\s+['\"](/[^'\"]*)['\"]")
+_REQUEST_NAME = re.compile(r"\b(?:req|request)\b")
+_ASSERTION_CALL = re.compile(r"\b(?:assert(?:\s*\.\s*[A-Za-z]+)?|expect)\s*\(")
+
+
+def _raw_path_from_request(text: str, start: int) -> bool:
+    """Is the path literal at `start` compared against the REQUEST, not some other URL (#225)?
+
+    `new URL(event.src).pathname === '/x'` compares a recorded media URL, and a comparison inside
+    `assert(...)`/`expect(...)` is a test oracle, not dispatch. Neither registers a route. Any other
+    receiver stays a route lead: a bare `pathname` or `url.pathname` is usually `new URL(req.url)`.
+    """
+    # The `.path` alternative starts AT the dot; keep it so the receiver test below sees `).`.
+    before = text[max(0, start - 400):start + (1 if text[start:start + 1] == "." else 0)].rstrip()
+    if before.endswith(")."):
+        close = len(before) - 2
+        depth, index = 0, close
+        while index >= 0:
+            if before[index] == ")":
+                depth += 1
+            elif before[index] == "(":
+                depth -= 1
+                if depth == 0:
+                    break
+            index -= 1
+        if index > 0 and re.search(r"\bnew\s+URL\s*$", before[:index]):
+            if not _REQUEST_NAME.search(before[index:close + 1]):
+                return False
+    for call in _ASSERTION_CALL.finditer(text, max(0, start - 2000), start):
+        opening = text.find("(", call.start())
+        depth, index = 0, opening
+        while index < len(text):
+            if text[index] == "(":
+                depth += 1
+            elif text[index] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            index += 1
+        if opening < start < index:
+            return False
+    return True
 # Hand-rolled-handler evidence: the raw node/http response API + request dispatch. Guards against
 # `http.createServer(expressApp)` — a FRAMEWORK app handed to createServer, whose real routes Noir
 # already found; without this we'd stamp a phantom `/*` on top of a mapped Express/Connect app.
@@ -304,8 +403,10 @@ def _raw_server_routes(ctx: RepoContext) -> list:
         tech = ("python-http" if is_py
                 else "bun-serve" if "Bun.serve" in text else "node-http")
         paths = []
-        for a, b in _RAW_PATH.findall(text):
-            pth = _clean_path(a or b)
+        for match in _RAW_PATH.finditer(text):
+            if match.group(1) and not _raw_path_from_request(text, match.start()):
+                continue
+            pth = _clean_path(match.group(1) or match.group(2))
             if pth and not _is_noise(pth) and pth not in paths:
                 paths.append(pth)
         # A hand-rolled dispatcher branches on method AND url together, but a regex can't reliably
@@ -354,7 +455,8 @@ def _resolve_sam_handler(ctx: RepoContext, tdir: str, codeuri: str, handler: str
     prefixes = [_pp.join(tdir, codeuri) if codeuri else tdir, tdir, codeuri, ""]
     for pre in prefixes:
         for mod2 in (mod, mod.replace("dist/", "src/"), mod.replace("build/", "src/"), mod.replace("dist/", "")):
-            base = _pp.normpath(_pp.join(pre, mod2)).lstrip("./") if pre else _pp.normpath(mod2).lstrip("./")
+            joined = _pp.join(pre, mod2) if pre else mod2
+            base = _pp.normpath(joined).removeprefix("./")
             for ext in _HANDLER_EXTS:
                 if base + ext in relset:
                     return base + ext
@@ -433,11 +535,49 @@ def _fallback(ctx: RepoContext) -> list:
         r["path"] = _clean_path(r["path"])
         if _is_noise(r["path"]):
             continue
-        k = (r["method"], r["path"])
+        k = _route_key(ctx, r)
         if k not in seen:
             seen.add(k)
             out.append(r)
     return out
+
+
+_NEXT_SERVER_DIRECTIVE = re.compile(r"^\s*(['\"])use server\1\s*;?")
+_NEXT_CLIENT_DIRECTIVE = re.compile(r"^\s*(['\"])use client\1\s*;?")
+_NEXT_ACTION_EXPORT = re.compile(
+    r"export\s+(?:async\s+function\s+([A-Za-z_$][\w$]*)\s*\(|"
+    r"(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*async\s*(?:\(|[A-Za-z_$][\w$]*\s*=>))")
+_NEXT_ACTION_SUFFIXES = {".ts", ".tsx", ".js", ".jsx", ".mjs"}
+
+
+def _next_server_actions(ctx: RepoContext) -> list:
+    """Discover Next.js `'use server'` module exported async Server Actions (POST endpoints)."""
+    rows = []
+    excludes = getattr(ctx, "excludes", None)
+    for p, rel, text in ctx.iter_code():
+        if p.suffix.lower() not in _NEXT_ACTION_SUFFIXES:
+            continue
+        if is_test_file(rel) or is_script_file(rel):
+            continue
+        if excludes and ctx._excluded(rel):
+            continue
+        if _in_skip_dir(rel, ctx.root):
+            continue
+        code = without_comments(text, p.suffix.lower())
+        if _NEXT_CLIENT_DIRECTIVE.match(code) or not _NEXT_SERVER_DIRECTIVE.match(code):
+            continue
+        stem = re.sub(r"\.(?:[tj]sx?|mjs)$", "", rel.replace("\\", "/"))
+        stem = re.sub(r"^(?:src/)?(?:app|pages)/", "", stem).strip("/")
+        seen: set[str] = set()
+        for m in _NEXT_ACTION_EXPORT.finditer(code):
+            name = m.group(1) or m.group(2)
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            action_path = f"/_actions/{stem}/{name}" if stem else f"/_actions/{name}"
+            rows.append({"method": "POST", "path": action_path, "params": [],
+                         "technology": "js_nextjs", "code_path": rel, "source": "next-server-action"})
+    return rows
 
 
 def _fallback_next_app_router(ctx: RepoContext) -> list:
@@ -449,8 +589,13 @@ def _fallback_next_app_router(ctx: RepoContext) -> list:
     method_rx = re.compile(r"export\s+(?:async\s+)?(?:function\s+|const\s+|let\s+)(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b")
     destructured_rx = re.compile(r"export\s+const\s*\{\s*([^}]*)\}\s*=")
     verb_word = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b")
+    excludes = getattr(ctx, "excludes", None)
     for p in ctx.glob("**/route.ts") + ctx.glob("**/route.js") + ctx.glob("**/route.tsx"):
         rel = ctx.rel(p)
+        if is_test_file(rel) or is_script_file(rel) or _in_skip_dir(rel, ctx.root):
+            continue
+        if excludes and ctx._excluded(rel):
+            continue
         m = re.search(r"(?:^|/)(?:src/)?(?:app|pages)/(.*)/route\.[tj]sx?$", rel)
         if not m:
             continue
@@ -471,6 +616,7 @@ def _fallback_next_app_router(ctx: RepoContext) -> list:
         for verb in sorted(verbs):
             rows.append({"method": verb, "path": path, "params": [],
                          "technology": "js_nextjs", "code_path": rel, "source": "fallback"})
+    rows.extend(_next_server_actions(ctx))
     return rows
 
 
@@ -523,28 +669,54 @@ class RoutesExtractor(Extractor):
     category = "surface"
 
     def extract(self, ctx: RepoContext, facts: dict) -> dict:
-        eps = _noir_scan(ctx.root, getattr(ctx, "excludes", None))
+        noir_status: dict = {}
+        eps = _noir_scan(ctx.root, getattr(ctx, "excludes", None), noir_status)
+        # A stub/mock that ignores `status` leaves it empty: infer the legacy reading from `eps`.
+        noir_status.setdefault("state", "ok" if eps is not None else "absent")
+        noir_status.setdefault("reason", "")
         if eps:                                    # noir ran AND found routes
             routes, spec_derived = _normalize_noir(eps)
+            for row in routes + spec_derived:
+                row["code_path"] = _route_source(ctx, row.get("code_path", ""))
+            seen_sources = set()
+            normalized = []
+            for row in routes:
+                key = (*_route_key(ctx, row), row["code_path"])
+                if key not in seen_sources:
+                    seen_sources.add(key)
+                    normalized.append(row)
+            routes = normalized
             engine = "noir"
-            # An app's OWN implemented OpenAPI spec (connexion / spec-first, e.g. VAmPI) IS its route
-            # list — SPEC_PATH excludes it by the openapi/swagger filename, but when the spec is the ONLY
-            # route source and not under a vendor/deps dir, promote it (else a whole spec-first API is
-            # 0-routes/unprobed — caught by the proof harness: VAmPI 19 endpoints → 0).
-            if not routes and spec_derived:
-                own = [r for r in spec_derived
-                       if not _VENDOR_DIR.search(str(r.get("code_path", "")).replace("\\", "/"))]
-                if own:
-                    routes = own
-                    spec_derived = [r for r in spec_derived if r not in own]
-                    engine = "noir (openapi-first: own spec is the route contract)"
+            # A non-vendored spec alone is still documentation, not registration.
+            # Connexion source evidence below is independent of Noir availability.
         elif eps is not None:                      # noir ran but found ZERO — back it up with the regex
             fb = _fallback(ctx)                     # pass so a framework noir can't parse doesn't become a
             routes, spec_derived = fb, []           # silent blind spot (0 routes → no authz, no probes)
             engine = "noir (0 routes) → regex-fallback backstop" if fb else "noir (0 routes)"
+        elif noir_status["state"] == "failed":     # noir INSTALLED but broken — not "absent"
+            routes, spec_derived = _fallback(ctx), []
+            engine = (f"regex-fallback (OWASP Noir failed: {noir_status['reason']} — "
+                      "run `websec doctor` to check the installed Noir)")
         else:                                      # noir absent
             routes, spec_derived = _fallback(ctx), []
             engine = "regex-fallback (install OWASP Noir for full coverage: brew install noir)"
+        # P1: when NOIR produced the routes, SUPPLEMENT with the generic router-call heuristic — Noir
+        # collapses hand-rolled routers (itty/Hono/Workers) to ~1 endpoint, so without this the entire
+        # dynamic half no-ops. (The fallback path already includes the heuristic.) Dedupe on (method,path).
+        if eps:
+            existing = {_route_key(ctx, r) for r in routes}
+            _excl = getattr(ctx, "excludes", None)
+            for r in _router_calls(ctx):
+                r["path"] = _clean_path(r["path"])
+                if _is_noise(r["path"]) or _in_skip_dir(r.get("code_path", ""), ctx.root):
+                    continue
+                if _excl and ctx._excluded(r.get("code_path", "")):
+                    continue
+                k = _route_key(ctx, r)
+                if k not in existing:
+                    existing.add(k)
+                    routes.append(r)
+
         # honor user --exclude against route code_paths too (Noir's own --exclude-path glob is
         # unreliable for bare dir names; this guarantees `--exclude <path>` drops those routes).
         if getattr(ctx, "excludes", None):
@@ -556,36 +728,21 @@ class RoutesExtractor(Extractor):
         routes = [r for r in routes if not _in_skip_dir(r.get("code_path", ""), ctx.root)]
         # Drop routes that actually live in FRONTEND API-client code / static hosting config (Noir
         # can't tell a React axios client from a server handler in a combined frontend+backend repo).
-        _client_routes = [r for r in routes if _looks_nonserver_route(r.get("code_path", ""), ctx)]
+        _client_routes = [r for r in routes
+                          if r.get("source") != "next-server-action"
+                          and _looks_nonserver_route(r.get("code_path", ""), ctx)]
         _client_excluded = len(_client_routes)
         if _client_routes:
             _cr = {id(r) for r in _client_routes}
             routes = [r for r in routes if id(r) not in _cr]
 
-        # P1: when NOIR produced the routes, SUPPLEMENT with the generic router-call heuristic — Noir
-        # collapses hand-rolled routers (itty/Hono/Workers) to ~1 endpoint, so without this the entire
-        # dynamic half no-ops. (The fallback path already includes the heuristic.) Dedupe on (method,path).
-        if eps:
-            existing = {(r["method"], r["path"]) for r in routes}
-            _excl = getattr(ctx, "excludes", None)
-            for r in _router_calls(ctx):
-                r["path"] = _clean_path(r["path"])
-                if _is_noise(r["path"]) or _in_skip_dir(r.get("code_path", ""), ctx.root):
-                    continue
-                if _excl and ctx._excluded(r.get("code_path", "")):
-                    continue
-                k = (r["method"], r["path"])
-                if k not in existing:
-                    existing.add(k)
-                    routes.append(r)
-
         # Supabase Edge Functions (Deno.serve) — synthesize /functions/v1/<name> routes in EVERY
         # engine path (noir-found, noir-zero, noir-absent), since none of them model Deno.serve.
-        edge_existing = {(r["method"], r["path"]) for r in routes}
+        edge_existing = {_route_key(ctx, r) for r in routes}
         for r in _supabase_edge_routes(ctx):
             if getattr(ctx, "excludes", None) and ctx._excluded(r.get("code_path", "")):
                 continue
-            k = (r["method"], r["path"])
+            k = _route_key(ctx, r)
             if k not in edge_existing:
                 edge_existing.add(k)
                 routes.append(r)
@@ -594,38 +751,74 @@ class RoutesExtractor(Extractor):
 
         # AWS SAM / serverless — Api/HttpApi events + Function URLs → real HTTP routes (none of the
         # engines above model template.yaml). Deduped on (method, path); a Function-URL AuthType is kept.
-        sam_existing = {(r["method"], r["path"]) for r in routes}
+        sam_existing = {_route_key(ctx, r) for r in routes}
         sam_public = 0
+        sam_added = 0
         for r in _sam_routes(ctx):
             if getattr(ctx, "excludes", None) and ctx._excluded(r.get("code_path", "")):
                 continue
-            k = (r["method"], r["path"])
+            k = _route_key(ctx, r)
             if k in sam_existing:
                 continue
             sam_existing.add(k)
             routes.append(r)
+            sam_added += 1
             if str(r.get("sam_auth_type", "")).upper() == "NONE":
                 sam_public += 1
-            if engine.startswith(("noir (0 routes)", "regex-fallback")):
-                engine += " + aws-sam"
+        if sam_added and engine.startswith(("noir (0 routes)", "regex-fallback")):
+            engine += " + aws-sam"
 
         # Raw non-framework HTTP servers (node:http createServer / Bun.serve / python http.server) —
         # invisible to Noir + the framework regexes. Raw routes carry method "ANY", so dedup on PATH
         # (a framework GET /x already covers the raw server's /x). Respects --exclude + SKIP_DIRS.
-        raw_existing_paths = {r["path"] for r in routes}
+        raw_existing_paths = {(_route_key(ctx, r)[0], r["path"]) for r in routes}
         raw_server_count = 0
         for r in _raw_server_routes(ctx):
             if getattr(ctx, "excludes", None) and ctx._excluded(r.get("code_path", "")):
                 continue
             if _in_skip_dir(r.get("code_path", ""), ctx.root):
                 continue
-            if r["path"] in raw_existing_paths:
+            raw_key = (_route_key(ctx, r)[0], r["path"])
+            if raw_key in raw_existing_paths:
                 continue
-            raw_existing_paths.add(r["path"])
+            raw_existing_paths.add(raw_key)
             routes.append(r)
             raw_server_count += 1
-            if engine.startswith(("noir (0 routes)", "regex-fallback")):
-                engine += " + raw-server"
+        if raw_server_count and engine.startswith(("noir (0 routes)", "regex-fallback")):
+            engine += " + raw-server"
+
+        existing = {_route_key(ctx, r) for r in routes}
+        connexion = analyze_connexion(ctx)
+        for row in connexion['routes']:
+            if _route_key(ctx, row) not in existing:
+                existing.add(_route_key(ctx, row))
+                routes.append(row)
+        if connexion['routes']:
+            engine += ' + connexion-registration'
+        trpc = analyze_trpc(ctx)
+        for row in trpc['routes']:
+            if _route_key(ctx, row) not in existing:
+                existing.add(_route_key(ctx, row))
+                routes.append(row)
+        if trpc['routes']:
+            engine += ' + trpc-registration'
+        for row in (facts.get("stack", {}).get("profiles") or {}).get("routes", []):
+            if _route_key(ctx, row) not in existing:
+                existing.add(_route_key(ctx, row))
+                routes.append(row)
+        django = analyze_django_urls(ctx, facts)
+        # ANY represents unresolved HTTP methods. If Noir already mapped a path
+        # in this service, retain its method evidence without a duplicate ANY row.
+        django_existing = {(_route_key(ctx, row)[0], row["path"]) for row in routes}
+        for row in django["routes"]:
+            key = (_route_key(ctx, row)[0], row["path"])
+            if key not in django_existing:
+                routes.append(row)
+                django_existing.add(key)
+        if django["routes"] or django["candidates"]:
+            engine += " + django-ast"
+        for row in routes:
+            row["service_id"] = _route_key(ctx, row)[0]
 
         # Fixture/example endpoints are NOT the app's attack surface — split them out of routes,
         # targeting, probes and findings, but KEEP them in FACTS (visible + auditable, so "0
@@ -651,8 +844,18 @@ class RoutesExtractor(Extractor):
                                 "handler-ish function(s) — route discovery is likely INCOMPLETE (a hand-rolled or "
                                 "dynamic router the engine can't follow). Treat empty §3 candidate lists as "
                                 "\"couldn't map\", NOT \"nothing there\" — map routes by hand before trusting the probes.")
+        if not coverage_warning and (django["gaps"] or django["errors"]):
+            coverage_warning = (f"Django URL discovery has {len(django['candidates'])} unresolved candidate(s); "
+                                "review routes.django gaps and errors before assuming mounts or HTTP methods.")
+        if not coverage_warning and (connexion['gaps'] or connexion['errors']):
+            coverage_warning = 'Connexion registration has unresolved evidence; review routes.connexion gaps/errors.'
+        if not coverage_warning and (trpc['gaps'] or trpc['errors']):
+            coverage_warning = 'tRPC composition has unresolved evidence; review routes.trpc gaps/errors.'
         out = {
             "engine": engine,
+            # Machine-readable engine outcome: `failed` + reason distinguishes a broken Noir from
+            # an absent one (both fall back to the regex pass).
+            "noir": {"state": noir_status["state"], "reason": noir_status["reason"]},
             "count": len(routes),
             "by_method": by_method,
             "by_technology": by_tech,
@@ -663,13 +866,16 @@ class RoutesExtractor(Extractor):
             "client_routes_excluded": _client_excluded,
             "serverless_public_endpoints": sam_public,   # Function URLs with AuthType: NONE (unauthenticated)
             "raw_server_endpoints": raw_server_count,    # non-framework http.createServer/Bun.serve/http.server
+            "django": django,
+            "connexion": connexion,
+            "trpc": trpc,
         }
         if spec_derived:
             from collections import Counter
             srcs = Counter(r["code_path"] for r in spec_derived)
             out["spec_derived_excluded"] = len(spec_derived)
             out["spec_derived_sources"] = [f"{n}× {f}" for f, n in srcs.most_common(8)]
-            out["note"] = (f"⚠ {len(spec_derived)} routes came from vendored API SPEC files "
+            out["note"] = (f"⚠ {len(spec_derived)} routes came from unregistered API SPEC files "
                            f"(OpenAPI/Swagger/GraphQL), not app handlers — EXCLUDED from the {len(routes)} "
                            f"app routes + all findings. Sources: {', '.join(f for f, _ in srcs.most_common(5))}.")
         if fixture_routes:

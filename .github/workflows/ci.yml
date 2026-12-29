@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:        # lets the release workflow dispatch CI against a bot-opened branch,
+                            # which GITHUB_TOKEN-created PRs never trigger on their own.
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -12,15 +18,16 @@ jobs:
   test:
     name: tests (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -35,3 +42,146 @@ jobs:
 
       - name: Run test suite
         run: python -m unittest discover -s tests -v
+
+  hermeticity:
+    # bug-217: the suite was not hermetic against ambient git config. A global core.hooksPath
+    # redirected every hook install in test_hooks out of the temp repo — silently, while the
+    # assertions still passed — and commit.gpgsign broke test_diffscope's commits outright. Bare
+    # GitHub runners have no global git config, so plain CI can never see this class of defect;
+    # agent sandboxes and Husky users hit it constantly. This leg manufactures that environment.
+    name: hermeticity (hostile git config)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e .
+
+      - name: Build a hostile global git config + sentinel hooks
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/globalhooks"
+          # post-commit holds ONLY a shebang: that is the shape hooks.uninstall() deletes outright
+          # once our marker block is stripped, so it detects the destructive path.
+          printf '#!/bin/sh\n' > "$RUNNER_TEMP/globalhooks/post-commit"
+          # pre-push carries foreign content: uninstall must preserve it byte-for-byte.
+          printf '#!/bin/sh\necho SENTINEL\n' > "$RUNNER_TEMP/globalhooks/pre-push"
+          chmod +x "$RUNNER_TEMP/globalhooks/"*
+          ( cd "$RUNNER_TEMP/globalhooks" && md5sum -- * > "$RUNNER_TEMP/hooks.md5" )
+          cat "$RUNNER_TEMP/hooks.md5"
+          cfg="$RUNNER_TEMP/gitconfig-hostile"
+          git config --file "$cfg" core.hooksPath "$RUNNER_TEMP/globalhooks"
+          git config --file "$cfg" core.autocrlf true
+          git config --file "$cfg" commit.gpgsign true
+          # …with a signer that always fails, so a test that commits without disabling signing fails
+          # here deterministically instead of depending on whether the runner has a usable gpg key.
+          git config --file "$cfg" gpg.program false
+          # A global gitignore hides untracked paths from `git status --porcelain`. A fixture
+          # that inherits it can pass locally and fail here — or worse, pass in both while
+          # asserting on a status that silently omits files. Developers commonly ignore
+          # __pycache__/ globally, which is exactly how this was missed.
+          printf '__pycache__/\n*.log\n.DS_Store\n' > "$RUNNER_TEMP/global-gitignore"
+          git config --file "$cfg" core.excludesFile "$RUNNER_TEMP/global-gitignore"
+          git config --file "$cfg" init.defaultBranch trunk
+          cat "$cfg"
+
+      - name: Suite must pass under that config
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/gitconfig-hostile
+        run: python -m unittest discover -s tests
+
+      - name: Sentinel hooks must be untouched (suite must not write outside its temp repos)
+        # A write that is later perfectly reverted is undetectable this way; the step above is the
+        # primary signal. This catches the residue: a deleted hook, a modified one, or a stray file.
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/globalhooks"
+          if ! md5sum -c "$RUNNER_TEMP/hooks.md5"; then
+            echo "::error::the test suite altered or deleted a git hook outside its own temp repo"
+            ls -la; exit 1
+          fi
+          extra=$(ls -1 | grep -vxE 'post-commit|pre-push' || true)
+          if [ -n "$extra" ]; then
+            echo "::error::the test suite created files in the global hooks dir: $extra"; exit 1
+          fi
+          echo "sentinel hooks intact"
+
+  suite-integrity:
+    # Guards the "green but wrong" failure mode that matters for a scanner: a change that makes CI
+    # pass by REMOVING coverage. A deleted or neutered test makes the suite greener AND faster, so
+    # neither a pass/fail signal nor a runtime ceiling catches it — only a floor does.
+    #
+    # The floor is DERIVED from the base commit, not stored here. A stored MIN_TESTS was itself a
+    # shared counter every branch adding tests had to edit: two branches each added two tests, both
+    # bumped 1241 -> 1243, and the rebase was clean *because* the values matched, leaving the floor
+    # two below the real suite with no conflict and no error. Counting the base at run time removes
+    # the number two branches can disagree about. A deliberate removal is still possible, via a
+    # `Test-Removal: <reason>` commit trailer that leaves the reason in the history.
+    name: suite-integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read      # reads this run's own job names to validate required-checks.json
+    env:
+      # The floor is derived from BASE_REF at run time — see the job comment above.
+      # For a PR that is the target branch's tip; for a push it is the previous commit.
+      BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'HEAD~1' }}
+      # The suite runs in ~10s on CI. 300s would have been 30x nominal and useless: the known
+      # failure in this class (docguard PR #328 — a test given "/" as its project dir walked the
+      # whole filesystem) was a 7.6x blowup that stayed GREEN throughout, and 7.6x of 10s still
+      # fits under 300s. 60s is 6x nominal, which catches that shape while tolerating a 3x slow
+      # runner. Loose enough for jitter, tight enough to mean something.
+      MAX_SECONDS: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # The derived floor reads the base commit's tests/ tree, which a depth-1 clone
+          # does not contain. Without this the floor silently degrades to "not enforced".
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e .
+
+      - name: Classifier unit tests (the logic that merges PRs without a human)
+        run: python -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
+      - name: Required-check names must match the jobs this run actually emits
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: python .github/scripts/verify_required_checks.py
+
+      - name: Count tests and enforce the floor
+        run: |
+          set -euo pipefail
+          # No pipe on purpose — a pipeline reports the exit code of its LAST stage and would mask
+          # a suite failure here.
+          start=$(date +%s)
+          rc=0
+          python -m unittest discover -s tests > "$RUNNER_TEMP/suite.log" 2>&1 || rc=$?
+          elapsed=$(( $(date +%s) - start ))
+          tail -5 "$RUNNER_TEMP/suite.log"
+          if [ "$rc" -ne 0 ]; then echo "::error::test suite failed"; exit "$rc"; fi
+
+          # awk, not `sed -n 's/...tests\?.../'` — `\?` is a GNU extension, so that form works on the
+          # runner while being unverifiable on a BSD-sed machine.
+          count=$(awk '/^Ran [0-9]+ tests? in /{n=$2} END{print n}' "$RUNNER_TEMP/suite.log")
+          if [ -z "$count" ]; then
+            echo "::error::could not parse the test count from unittest output"; exit 1
+          fi
+          echo "ran $count tests in ${elapsed}s (ceiling ${MAX_SECONDS}s)"
+
+          if [ "$elapsed" -gt "$MAX_SECONDS" ]; then
+            echo "::error::suite took ${elapsed}s (> ${MAX_SECONDS}s) — likely a test blocking on the network"
+            exit 1
+          fi
+
+      - name: Enforce the derived test floor (no stored counter)
+        run: |
+          set -euo pipefail
+          python .github/scripts/test_floor.py --base-ref "$BASE_REF"

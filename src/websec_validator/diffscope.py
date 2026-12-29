@@ -29,8 +29,8 @@ _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 def _git(target: Path, *args: str, timeout: int = 60):
     try:
-        p = subprocess.run(["git", "-C", str(target), *args],
-                           capture_output=True, text=True, timeout=timeout)
+        from .git_read import run
+        p = run(target, *args, timeout=timeout)
         return (p.stdout, None) if p.returncode == 0 else (None, (p.stderr or "").strip()[:200])
     except FileNotFoundError:
         return None, "git not found on PATH"
@@ -43,6 +43,8 @@ def _git(target: Path, *args: str, timeout: int = 60):
 def compute(target: Path, ref: str) -> dict:
     """→ {base, files:{rel: [(start,end), …]}, error}. `files` holds ADDED/modified line ranges."""
     base = (ref or "").strip()
+    if base.startswith("-"):
+        return {"base": base, "error": "invalid diff ref: cannot start with '-'", "files": {}}
     if base.endswith("..HEAD"):
         base = base[: -len("..HEAD")].rstrip(".")            # accept `main..HEAD` / `main...HEAD`
     if not base:
@@ -55,13 +57,26 @@ def compute(target: Path, ref: str) -> dict:
     if ref_err is not None:
         return {"base": base, "files": {}, "error": f"unknown git ref: {base}"}
 
+    # Where the target sits inside the work tree ("" at the top level, "svc/" for a subdirectory).
+    # Recorded so a reader of the scope can see which tree the paths were made relative to.
+    prefix, err = _git(target, "rev-parse", "--show-prefix")
+    if err is not None:
+        return {"base": base, "files": {}, "error": err}
+
     # Pin the diff format: diff.noprefix / diff.mnemonicPrefix / core.quotePath / diff.external are
     # common global settings that change or replace this output. Any of them would yield zero parsed
     # files → "nothing changed" → the scoped --fail-on gate silently passes. Never let a developer's
     # git config turn the CI gate off.
+    #
+    # `--relative`: findings are relative to the TARGET, git's paths to the REPOSITORY ROOT. Scanning
+    # a subdirectory (`websec run svc --diff main`) compared `svc/src/app.py` with `src/app.py`, so
+    # every finding read as "untouched" and the scoped --fail-on gate passed a new finding in a
+    # changed file (fail-open). `--relative` (git runs with `-C target`) makes git itself rewrite the
+    # paths relative to the target and drop changes outside it, where no finding of this run can
+    # sit. Hunk line numbers are per file and need no translation. At the top level it is a no-op.
     diff, err = _git(target, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
-                     "-c", "core.quotePath=false", "diff", "--no-ext-diff", "-U0", "--no-color",
-                     f"{base}...HEAD")
+                     "-c", "core.quotePath=false", "diff", "--relative", "--no-ext-diff", "--no-textconv",
+                     "-U0", "--no-color", f"{base}...HEAD")
     if err is not None:
         return {"base": base, "files": {}, "error": err}
 
@@ -81,16 +96,19 @@ def compute(target: Path, ref: str) -> dict:
                 count = int(m.group(2)) if m.group(2) is not None else 1
                 if count > 0:                                 # count==0 ⇒ pure deletion, no new lines
                     files[current].append((start, start + count - 1))
-    return {"base": base, "files": files, "error": None}
+    return {"base": base, "files": files, "error": None, "repo_prefix": (prefix or "").strip()}
 
 
 def _norm(p: str) -> str:
-    return (p or "").replace("\\", "/").lstrip("./")
+    clean = (p or "").replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean
 
 
 def in_scope(location: str, scope: dict) -> str:
     """file-level verdict for a finding location: 'in-changed-file' | 'untouched'."""
-    loc = _norm(str(location).split(":")[0])
+    loc = _norm(re.sub(r":L?\d+(?::\d+)?$", "", str(location)))
     if not loc:
         return "untouched"
     return "in-changed-file" if loc in {_norm(f) for f in scope.get("files", {})} else "untouched"
@@ -99,7 +117,7 @@ def in_scope(location: str, scope: dict) -> str:
 def line_in_hunk(location: str, line: int, scope: dict) -> bool:
     """True when a finding's LINE falls inside an added/modified hunk — the validation the LLM
     reviewers skip. Only meaningful for findings that carry a line (static scanner hits)."""
-    loc = _norm(str(location).split(":")[0])
+    loc = _norm(re.sub(r":L?\d+(?::\d+)?$", "", str(location)))
     for f, ranges in (scope.get("files", {}) or {}).items():
         if _norm(f) == loc:
             return any(a <= int(line) <= b for a, b in ranges)
@@ -123,11 +141,15 @@ def annotate(ledger: dict, scope: dict) -> dict:
             if cand and in_scope(cand, scope) == "in-changed-file":
                 state = "in-changed-file"
                 # a location like "src/a.ts:42" carries a line — validate it against the hunks
-                for c in candidates:
-                    if c and ":" in str(c):
-                        tail = str(c).rsplit(":", 1)[-1]
-                        if tail.isdigit() and line_in_hunk(c, int(tail), scope):
-                            state = "in-changed-hunk"
+                raw_line = f.get("line")
+                if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line > 0 and line_in_hunk(cand, raw_line, scope):
+                    state = "in-changed-hunk"
+                else:
+                    for c in candidates:
+                        if c and ":" in str(c):
+                            tail = str(c).rsplit(":", 1)[-1]
+                            if tail.isdigit() and line_in_hunk(c, int(tail), scope):
+                                state = "in-changed-hunk"
                 break
         f["diff_state"] = state
         if state.startswith("in-changed"):

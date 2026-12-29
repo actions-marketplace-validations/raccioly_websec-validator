@@ -1,0 +1,45 @@
+name: Bot PR triage
+
+# Jules PRs: .github/scripts/jules_policy.py (pure, unit-tested in test_jules_policy.py).
+# pull_request_target runs with write scope against the BASE repo. Nothing here checks out or
+# executes PR code — the PR is inspected through the API only, and the scripts come from the
+# default branch.
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+# Serialised: the queue cap and the duplicate check read the other open PRs, so two triages racing
+# would each see the queue one short and both keep their PR.
+concurrency:
+  group: bot-triage
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    # Only bot-authored PRs. A human's PR is never auto-closed.
+    if: >-
+      github.event.pull_request.user.login == 'google-labs-jules[bot]' ||
+      github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out automation from the default branch (never the PR head)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Triage
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python .github/scripts/bot_triage.py

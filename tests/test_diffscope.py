@@ -1,6 +1,7 @@
 """Diff scoping — changed files + exact hunk line ranges (the line-in-diff validation LLM reviewers skip)."""
 
 import shutil
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,9 +14,18 @@ from websec_validator import diffscope  # noqa: E402
 
 
 def _repo():
+    import atexit
+    import shutil
     d = Path(tempfile.mkdtemp())
+    atexit.register(shutil.rmtree, d, True)
     subprocess.run(["git", "init", "-q", str(d)], check=True)
-    for k, v in (("user.email", "t@t"), ("user.name", "t")):
+    # Pin every ambient git setting these tests depend on. A developer or agent-sandbox global config
+    # otherwise reaches in: commit.gpgsign=true fails the commits outright (no secret key), autocrlf
+    # rewrites line endings under assertions that check exact hunk ranges, and a global core.hooksPath
+    # runs someone else's post-commit hook inside our fixture repo.
+    for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false"),
+                 ("core.autocrlf", "false"), ("core.hooksPath", ".git/hooks"),
+                 ("core.excludesFile", os.devnull)):
         subprocess.run(["git", "-C", str(d), "config", k, v], check=True)
     return d
 
@@ -67,13 +77,14 @@ class ComputeTests(unittest.TestCase):
         self.assertEqual(scope["files"], {})
 
     def test_non_git_directory_is_a_clean_error(self):
-        d = Path(tempfile.mkdtemp())
-        scope = diffscope.compute(d, "main")
-        self.assertIsNotNone(scope["error"])
-        self.assertEqual(scope["files"], {})
+        with tempfile.TemporaryDirectory() as td:
+            scope = diffscope.compute(Path(td), "main")
+            self.assertIsNotNone(scope["error"])
+            self.assertEqual(scope["files"], {})
 
     def test_empty_ref_rejected(self):
-        self.assertIn("empty", diffscope.compute(Path(tempfile.mkdtemp()), "  ")["error"])
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIn("empty", diffscope.compute(Path(td), "  ")["error"])
 
 
 class ScopingTests(unittest.TestCase):

@@ -49,7 +49,7 @@ SINK_MONEY = re.compile(
 SINK_CREDENTIAL = re.compile(
     r"\b(?:totp|2fa|mfa|authenticator)[_-]?(?:seed|secret|key)\b|\botpauth://"
     r"|\b(?:recovery|seed|mnemonic)[_-]?phrase\b|\bmnemonic\b|\bprivate[_-]?key\b|\brecovery[_-]?code\b"
-    r"|\b(?:api|license|licence|access)[_-]?key\b|\bclient[_-]?secret\b", re.I)
+    r"|\b(?:api|license|license|access)[_-]?key\b|\bclient[_-]?secret\b", re.I)
 SINK_CONFIG = re.compile(
     r"\bwebhook[_-]?url\b|\bcallback[_-]?url\b|\bdns[_-]?record\b|\bnameserver\b|\bcname[_-]?record\b"
     r"|\binvoice[\s\S]{0,18}(?:account|iban|instructions|number)\b", re.I)
@@ -112,7 +112,10 @@ OVERCLAIM = re.compile(
 WS_USAGE = re.compile(r"new\s+WebSocket\(|socket\.io|graphql-ws|subscriptions-transport-ws|appsync-realtime"
                       r"|\bwss?://", re.I)
 WS_COOKIE_AUTH = re.compile(r"withCredentials\s*:\s*true|credentials\s*:\s*['\"]include['\"]"
-                            r"|document\.cookie[\s\S]{0,80}?(?:socket|ws\b|websocket)", re.I)
+                            # `ws` needs a non-letter before it: `ws\b` alone matched the end of "Windows"
+                            # in a nearby comment (#202, hardened). `socket` keeps substring matching so
+                            # `socketUrl` / `createSocket` near the cookie read still count.
+                            r"|document\.cookie[\s\S]{0,80}?(?:socket|(?<![a-z])ws\b|websocket)", re.I)
 
 
 class ClientIntegrityExtractor(Extractor):

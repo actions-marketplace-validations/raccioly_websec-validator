@@ -17,9 +17,13 @@ rollout UNDER-reports cascading failures (the first block masks the rest).
 
 from __future__ import annotations
 
+import ast
 import re
 
 from .base import Extractor, RepoContext, is_script_file, is_test_file
+from .profiles import manifest_paths, node_metadata, service_for
+from .syntax import call_expression, in_literal, js_functions, split_arguments, without_comments
+from . import django_responses
 
 CSP_ANY = re.compile(r"Content-Security-Policy|contentSecurityPolicy|helmet[\s\S]{0,40}?\bcsp\b"
                      r"|useCspNonce|cspDirectives", re.I)
@@ -36,7 +40,7 @@ HSTS_PRELOAD = re.compile(r"\bpreload\b", re.I)
 # A file that looks like it serves the API surface (vs the HTML/document/app shell). Used only to
 # spot the "HSTS on /api but not the page" partial-coverage smell — heuristic, framed as "verify".
 API_SCOPED = re.compile(r"(?:^|/)(?:api|routes?|server|lambda|handler|functions?|controllers?)(?:/|\.|$)", re.I)
-HTML_SURFACE = re.compile(r"\.(?:html|tsx|jsx|vue|svelte|astro)$|_document|app/layout|index\.html", re.I)
+HTML_SURFACE = re.compile(r"\.(?:html|vue|svelte|astro)$|index\.html", re.I)
 # HTML built/served in CODE (a Worker / server-rendered app emitting template-literal HTML) — so CSP
 # applies even with no frontend framework. This is the gap that missed a Cloudflare Worker's CSP.
 HTML_CONTENT = re.compile(r"<!DOCTYPE\s+html|<html[\s>]|text/html|res\.send\(\s*[`'\"]\s*<|c\.html\(", re.I)
@@ -44,23 +48,14 @@ HTML_CONTENT = re.compile(r"<!DOCTYPE\s+html|<html[\s>]|text/html|res\.send\(\s*
 # This is what separates a real browser-facing surface from a Python/CLI report generator — the latter
 # emits `<!DOCTYPE html>` into a file with no serving verb, so it must NOT trigger CSP/clickjacking leads.
 SERVE_VERB = re.compile(
-    r"new\s+Response\s*\(|res\.(?:send|write|end|render|type)\b|reply\.(?:send|type|code|header)"
-    r"|HttpResponse\s*\(|make_response\s*\(|self\.wfile\.write|start_response|sendFile|context\.res\b"
-    r"|addEventListener\(\s*['\"]fetch|export\s+default\s*\{[^}]*\bfetch\b", re.I)
-FRONTEND_FW = {"react", "next", "nextjs", "vue", "nuxt", "svelte", "sveltekit", "angular", "astro", "remix", "solid"}
-# Cookie hardening — "report the PASS" (HttpOnly+Secure+SameSite ✓ builds trust + is a regression
-# assertion) and flag the gap. Flags are matched per cookie-setting file (lenient — a positive lead).
-SET_COOKIE = re.compile(r"set-?cookie|res\.cookie\(|cookies\.set\(|\.setCookie\(|c\.cookie\(", re.I)
-CK_HTTPONLY = re.compile(r"httponly", re.I)
-# `secure` set literally OR via the idiomatic conditional (`secure: isProduction()`, `secure: !dev`,
-# `secure: process.env.NODE_ENV === 'production'`, `secure: config.secureCookies`) — the conditional
-# forms were read as "Secure missing" before (the conditional `secure: isProduction()` FP).
-CK_SECURE = re.compile(
-    r";\s*secure\b|\bsecure\s*[:=]\s*true|\bsecure\s*:\s*!|"
-    r"\bsecure\s*:\s*(?:is[A-Z]\w*|process\.env|config\.|env\.|ctx\.|opts?\.|options\.|settings\.|"
-    r"[A-Za-z_$][\w$.]*\s*[=!]==|[A-Za-z_$][\w$.]*\s*\?|[A-Za-z_$][\w$.]*\([^)]*\))", re.I)
-CK_SAMESITE = re.compile(r"samesite", re.I)
-
+    r"\b(?:new\s+Response|res\.(?:send|write|end|render|type)|reply\.(?:send|type|code|header)"
+    r"|HttpResponse|make_response|self\.wfile\.write|start_response|sendFile|c\.html)\s*\(", re.I)
+# React/JSX can render native views or be a reusable library. Browser renderer
+# dependencies are separate evidence; neither dependency presence nor a DOM call
+# proves that the repository is deployed as a website.
+FRONTEND_FW = {"next", "nextjs", "vue", "nuxt", "svelte", "sveltekit", "angular", "astro", "remix", "solid"}
+BROWSER_RENDERERS = {"react-dom", "react-native-web"}
+BROWSER_DOM = re.compile(r"\bdocument\.(?:getElementById|querySelector(?:All)?|createElement|write)\s*\(")
 # CORS misconfiguration — the high-impact form is an Allow-Origin that REFLECTS the request Origin (or
 # `*`) TOGETHER with Allow-Credentials:true, which lets any site read authenticated responses.
 CORS_REFLECT = re.compile(
@@ -77,7 +72,7 @@ NEXT_HEADERS_FN = re.compile(r"async\s+headers\s*\(|\bheaders\s*\(\s*\)\s*\{|key
 NEXT_CSP = re.compile(r"Content-Security-Policy", re.I)
 NEXT_XFO = re.compile(r"X-Frame-Options|frame-ancestors", re.I)
 
-# Clickjacking defence — X-Frame-Options OR a CSP `frame-ancestors` directive OR helmet's frameguard.
+# Clickjacking defense — X-Frame-Options OR a CSP `frame-ancestors` directive OR helmet's frameguard.
 # Framework-agnostic baseline (parallels CSP/HSTS): if a web surface sets NEITHER, the app is framable
 # and vulnerable to UI-redress. `frame-ancestors` is the modern control, XFO the legacy fallback.
 CLICKJACK_GUARD = re.compile(r"X-Frame-Options|frame-ancestors|frameguard\b|frameGuard\b|xFrameOptions", re.I)
@@ -87,6 +82,253 @@ CSRF_LIB = re.compile(
     r"\bcsurf\b|csrf-csrf|@fastify/csrf|\blusca\b|edge-csrf|next-csrf|\bcsrf_?token\b|csrfToken|xsrf|"
     r"CsrfViewMiddleware|csrf_protect|protect_from_forgery|X-CSRF-Token|X-XSRF-TOKEN|SameSite\s*=\s*Strict", re.I)
 
+_TLS_DISABLE_ALWAYS = re.compile(
+    r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*[:=]\s*['\"]?0['\"]?"
+    r"|\brejectUnauthorized\s*:\s*false\b"
+    r"|\bInsecureSkipVerify\s*:\s*true\b"
+    r"|ssl\._create_unverified_context\b"
+    r"|\bverify_ssl\s*=\s*False\b")
+_PY_HTTP_CLIENTS = ("requests", "httpx", "aiohttp", "urllib3")
+_PY_HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "request"}
+_PY_HTTP_RECEIVER_HINT = ("session", "client", "http", "requests", "httpx", "aiohttp")
+_PY_HTTP_CTORS = {
+    ("requests", "session"),
+    ("httpx", "client"),
+    ("httpx", "asyncclient"),
+    ("aiohttp", "clientsession"),
+    ("urllib3", "poolmanager"),
+    ("urllib3", "proxymanager"),
+    ("urllib3", "httpsconnectionpool"),
+}
+_PY_HTTP_CTOR_NAMES = {name for _, name in _PY_HTTP_CTORS}
+_TLS_PY_SAME_LINE_FALLBACK = re.compile(
+    r"\b(?:requests|httpx|aiohttp|urllib3)\.[A-Za-z_]\w*\([^\n]*\bverify\s*=\s*False\b"
+)
+
+
+def _py_call_names(node: ast.AST) -> list[str]:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, (ast.Attribute, ast.Call)):
+        if isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        else:
+            cur = cur.func
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    parts.reverse()
+    return parts
+
+
+def _is_py_http_tls_call(
+    func: ast.AST,
+    bound_clients: set[str],
+    imported_http_funcs: set[str],
+    http_modules: set[str],
+) -> bool:
+    parts = [p.lower() for p in _py_call_names(func)]
+    if not parts:
+        return False
+    if parts[0] in http_modules:
+        return True
+    if len(parts) == 1 and parts[0] in imported_http_funcs:
+        return True
+    if len(parts) >= 2 and parts[-1] in _PY_HTTP_METHODS:
+        receiver = ".".join(parts[:-1])
+        return (
+            receiver in bound_clients
+            or parts[0] in bound_clients
+            or any(hint in receiver for hint in _PY_HTTP_RECEIVER_HINT)
+        )
+    return False
+
+
+def _has_python_http_verify_false(code: str) -> bool:
+    """Detect Python HTTP client `verify=False` via AST without matching unrelated calls like `jwt.decode`."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return any(not in_literal(code, m.start()) for m in _TLS_PY_SAME_LINE_FALLBACK.finditer(code))
+
+    http_modules = set(_PY_HTTP_CLIENTS)
+    imported_http_funcs: set[str] = set()
+    imported_http_ctors: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0].lower()
+                if root in _PY_HTTP_CLIENTS:
+                    http_modules.add((alias.asname or root).lower())
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".", 1)[0].lower()
+            if root in _PY_HTTP_CLIENTS:
+                for alias in node.names:
+                    orig = alias.name.lower()
+                    bound = (alias.asname or alias.name).lower()
+                    if orig in _PY_HTTP_METHODS:
+                        imported_http_funcs.add(bound)
+                    if orig in _PY_HTTP_CTOR_NAMES:
+                        imported_http_ctors.add(bound)
+
+    def _is_ctor_call(expr: ast.AST | None) -> bool:
+        if not isinstance(expr, ast.Call):
+            return False
+        parts = [p.lower() for p in _py_call_names(expr.func)]
+        if len(parts) >= 2 and parts[0] in http_modules and (
+            (parts[0], parts[-1]) in _PY_HTTP_CTORS or parts[-1] in _PY_HTTP_CTOR_NAMES
+        ):
+            return True
+        return len(parts) == 1 and parts[0] in imported_http_ctors
+
+    bound_clients: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and _is_ctor_call(node.value):
+            for tgt in node.targets:
+                if isinstance(tgt, (ast.Name, ast.Attribute)):
+                    name = ".".join(p.lower() for p in _py_call_names(tgt))
+                    if name:
+                        bound_clients.add(name)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None and _is_ctor_call(node.value):
+            if isinstance(node.target, (ast.Name, ast.Attribute)):
+                name = ".".join(p.lower() for p in _py_call_names(node.target))
+                if name:
+                    bound_clients.add(name)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if _is_ctor_call(item.context_expr) and isinstance(item.optional_vars, (ast.Name, ast.Attribute)):
+                    name = ".".join(p.lower() for p in _py_call_names(item.optional_vars))
+                    if name:
+                        bound_clients.add(name)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg in {"verify", "verify_ssl"} and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                    if kw.arg == "verify_ssl" or _is_py_http_tls_call(
+                        node.func, bound_clients, imported_http_funcs, http_modules
+                    ):
+                        return True
+        elif isinstance(node, ast.Assign):
+            if isinstance(node.value, ast.Constant) and node.value.value is False:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Attribute) and tgt.attr in {"verify", "verify_ssl"}:
+                        owner = ".".join(p.lower() for p in _py_call_names(tgt.value))
+                        if (
+                            tgt.attr == "verify_ssl"
+                            or owner in bound_clients
+                            or any(h in owner for h in _PY_HTTP_RECEIVER_HINT)
+                        ):
+                            return True
+    return False
+
+
+def _literal(value: str) -> str | None:
+    value = value.strip()
+    if (len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]
+            and "\\" not in value[1:-1] and value[0] not in value[1:-1]):
+        return value[1:-1]
+    return None
+
+
+def _cookie_options(expression: str) -> dict | None:
+    expression = expression.strip()
+    if not expression.startswith("{") or not expression.endswith("}"):
+        return None
+    options = {}
+    for field in split_arguments(expression[1:-1]):
+        if not field:
+            continue
+        match = re.fullmatch(r"(?:([\w$]+)|['\"]([\w$]+)['\"])\s*:\s*(.+)", field, re.S)
+        if not match or (match[1] or match[2]) in options:
+            return None  # spreads, shorthand and conflicting keys cannot prove flags
+        options[match[1] or match[2]] = match[3].strip()
+    return options
+
+
+def _header_cookie(value: str | None) -> tuple[str, dict]:
+    flags = {key: None for key in ("httponly", "secure", "samesite")}
+    if value is None:
+        return "unknown", flags
+    fields = [part.strip().lower() for part in value.split(";")]
+    return fields[0].split("=", 1)[0], {
+        "httponly": "httponly" in fields, "secure": "secure" in fields,
+        "samesite": any(field in {"samesite=lax", "samesite=strict"} for field in fields)}
+
+
+def _cookie_sites(source: str, rel: str, inventory: list) -> list[dict]:
+    """Known cookie setters and Set-Cookie header calls, evaluated independently."""
+    sites = []
+    calls = re.compile(r"\b[\w$]+(?:\.[\w$]+)*\.(?:cookie|setCookie|set|append|setHeader|header)\s*\(")
+    for match in calls.finditer(source):
+        if in_literal(source, match.start()):
+            continue
+        expression = call_expression(source, match.start())
+        if not expression.endswith(")"):
+            continue
+        callee = expression[:expression.find("(")].strip()
+        args = split_arguments(expression[expression.find("(")+1:-1])
+        header = bool(args and (_literal(args[0]) or "").lower() == "set-cookie")
+        setter = callee.endswith((".cookie", ".setCookie", "cookies.set"))
+        if not header and not setter:
+            continue
+        flags = {key: None for key in ("httponly", "secure", "samesite")}
+        name = "unknown"
+        if header:
+            value = _literal(args[1]) if len(args) > 1 else None
+            name, flags = _header_cookie(value)
+        else:
+            object_form = len(args) == 1 and args[0].strip().startswith("{")
+            options = _cookie_options(args[0] if object_form else args[2] if len(args) > 2 else "{}")
+            name = (_literal(options.get("name", "")) if object_form and options else
+                    _literal(args[0]) if args else None) or "unknown"
+            if options is not None:
+                for flag, key in (("httponly", "httpOnly"), ("secure", "secure")):
+                    value = options.get(key, "false")
+                    flags[flag] = True if value == "true" else False if value == "false" else None
+                value = options.get("sameSite")
+                flags["samesite"] = (False if value is None or value == "false" else
+                                     True if value == "true" or (_literal(value) or "").lower() in {"lax", "strict"} else
+                                     False if (_literal(value) or "").lower() == "none" else None)
+        sites.append({"file": rel, "line": source.count("\n", 0, match.start()) + 1,
+                      "service_id": service_for(inventory, rel).get("id", "."), "name": name,
+                      **flags, "verified": all(value is True for value in flags.values()),
+                      "basis": "literal flags on this setter; dynamic values unverified"})
+    # Header maps and subscript assignments were supported by the old broad
+    # Set-Cookie signal. Preserve them without borrowing flags from other text.
+    for key in re.finditer(r"(['\"])Set-Cookie\1\s*(?::|\]\s*=)", source, re.I):
+        if key.start() and in_literal(source, key.start() - 1):
+            continue
+        before = source[max(0, key.start() - 160):key.start()]
+        assignment = bool(re.search(r"\b[\w$.]+\.headers\s*\[\s*$", before))
+        header_map = bool(re.search(r"\bheaders\s*:\s*\{[^{}]*$", before))
+        if not assignment and not header_map:
+            continue
+        tail = source[key.end():].lstrip()
+        literal = re.match(r'''(?:"[^"\\]*"|'[^'\\]*')(?=\s*(?:[,};\n]|$))''', tail)
+        name, flags = _header_cookie(_literal(literal[0]) if literal else None)
+        sites.append({"file": rel, "line": source.count("\n", 0, key.start()) + 1,
+                      "service_id": service_for(inventory, rel).get("id", "."), "name": name,
+                      **flags, "verified": all(value is True for value in flags.values()),
+                      "basis": "Set-Cookie header map or assignment; dynamic values unverified"})
+    return sites
+
+
+
+_STATE_CHANGING = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _may_change_state(route: dict) -> bool:
+    """False only for a raw server whose detected dispatch methods are all read-only (#225).
+
+    A framework `GET` handler can still change state (`GET /logout`, `GET /confirm?…`), so its
+    declared method is not proof; only a hand-rolled listener whose method checks name nothing
+    but read-only verbs is. A route with no detected methods stays a possible write.
+    """
+    if str(route.get("method") or "").upper() in _STATE_CHANGING:
+        return True
+    detected = {str(item).upper() for item in route.get("methods_detected") or []}
+    return not detected or bool(detected & _STATE_CHANGING)
 
 class TransportSecurityExtractor(Extractor):
     name = "transport_security"
@@ -95,18 +337,28 @@ class TransportSecurityExtractor(Extractor):
     def extract(self, ctx: RepoContext, facts: dict) -> dict:
         frameworks = {f.lower() for f in (facts.get("stack") or {}).get("frameworks", [])}
         has_routes = bool((facts.get("routes") or {}).get("endpoints"))
+        renderers = set()
+        for path in manifest_paths(ctx):
+            if path.name == "package.json":
+                renderers.update(node_metadata(ctx.text(path))["dependencies"] & BROWSER_RENDERERS)
+        frontend_hint = bool(frameworks & FRONTEND_FW or renderers)
 
         csp_present = csp_self = csp_nonce = csp_unsafe = False
         hsts_present = hsts_sub = hsts_preload = False
         clickjack_guard = False        # X-Frame-Options / CSP frame-ancestors / helmet frameguard anywhere
         csrf_plumbing = False          # a CSRF token lib / middleware / field present anywhere in the repo
         server_actions = False         # Next.js `'use server'` — Server Actions carry a built-in Origin CSRF check
-        html_surface = bool(frameworks & FRONTEND_FW)
-        serves_html = bool(frameworks & FRONTEND_FW)   # HTML actually SERVED over HTTP (vs an HTML string written to a file)
+        html_surface = frontend_hint
+        serves_html = frontend_hint
         inline_handlers = []
         sets_cookie = ck_httponly = ck_secure = ck_samesite = False
         hsts_files, hsts_api_only, hsts_html = [], True, False
         extra_findings: list = []     # CORS / SRI / next-config — emitted alongside the CSP/HSTS set
+        cookie_sites = []
+        django_observations, django_errors = [], []
+        django_budget = {'bytes': 0, 'observations': 0}
+        default_auth_handlers: dict[str, set[str]] = {}
+        inventory = (facts.get("stack") or {}).get("service_inventory", [])
 
         # config manifests carry headers too (next.config, vercel.json, netlify.toml, _headers)
         manifests = "\n".join(ctx.manifest(n) for n in
@@ -116,13 +368,58 @@ class TransportSecurityExtractor(Extractor):
         for _p, rel, text in ctx.iter_code():
             if is_test_file(rel) or is_script_file(rel):
                 continue
-            if HTML_SURFACE.search(rel) or HTML_CONTENT.search(text):
-                html_surface = True
-                # a frontend file (.tsx/.vue/.html) IS the served shell; HTML in code counts only if a
-                # serving verb (new Response / res.send / HttpResponse …) actually returns it over HTTP.
-                if HTML_SURFACE.search(rel) or SERVE_VERB.search(text):
-                    serves_html = True
-            blob = text
+            code = without_comments(text, _p.suffix)
+            if _p.suffix == '.py':
+                observed = django_responses.analyze(text, django_budget)
+                django_observations.extend(dict(row, file=rel) for row in observed['observations'])
+                django_errors.extend(dict(row, file=rel) for row in observed['errors'])
+                if observed['observations']:
+                    html_surface = serves_html = True
+            browser_dom = any(not in_literal(code, match.start()) for match in BROWSER_DOM.finditer(code))
+            if browser_dom:
+                html_surface = serves_html = True
+            # Response prose and unrelated HTML strings cannot combine into a
+            # browser surface. Require HTML evidence in the actual bounded call.
+            response_html = any(
+                not in_literal(code, match.start())
+                and HTML_CONTENT.search(call_expression(code, match.start()))
+                for match in SERVE_VERB.finditer(code))
+            if HTML_SURFACE.search(rel) or response_html:
+                html_surface = serves_html = True
+            blob = code
+            cookie_sites.extend(_cookie_sites(code, rel, inventory))
+            # Auth.js/NextAuth's own default cookie policy is relevant only where
+            # initialized, and never establishes flags for manually created cookies.
+            imports = list(re.finditer(r"\bimport\s+NextAuth\s+from\s+['\"]next-auth['\"]", code))
+            auth_import = any(not in_literal(code, item.start()) for item in imports)
+            scopes = js_functions(code) if auth_import else []
+            for init in re.finditer(r"\bNextAuth\s*\(", code):
+                if (auth_import and not in_literal(code, init.start())
+                        and not any(scope["start"] <= init.start() < scope["end"] for scope in scopes)):
+                    call = call_expression(code, init.start())
+                    options = _cookie_options(call[call.find("(") + 1:-1])
+                    if options is not None and "cookies" not in options and not re.search(
+                            r"\b(?:function|class|const|let|var)\s+NextAuth\b|\bNextAuth\s*=", code):
+                        # Initialization alone does not own any HTTP route. Require
+                        # a direct method export or an explicit handler re-export.
+                        prefix = code[:init.start()]
+                        binding = re.search(r"\b(export\s+)?const\s+([\w$]+)\s*=\s*$", prefix)
+                        methods = set()
+                        if binding:
+                            name = binding[2]
+                            if binding[1] and name in {"GET", "POST"}:
+                                methods.add(name)
+                            if len(re.findall(r"\b" + re.escape(name) + r"\s*=(?!=)", code)) == 1:
+                                for export in re.finditer(r"\bexport\s*\{([^{}]+)\}\s*;?", code):
+                                    if not in_literal(code, export.start()):
+                                        for entry in split_arguments(export[1]):
+                                            renamed = re.fullmatch(re.escape(name) + r"\s+as\s+(GET|POST)", entry)
+                                            if renamed:
+                                                methods.add(renamed[1])
+                        elif re.search(r"\bexport\s+default\s*$", prefix) and re.search(
+                                r"(?:^|/)pages/api/auth/", rel):
+                            methods.update({"GET", "POST"})
+                        default_auth_handlers.setdefault(rel, set()).update(methods)
             # CORS misconfig — reflected/wildcard Allow-Origin together with credentials = any site
             # reads authed responses (CWE-942). Server-side only.
             if CORS_CREDS.search(blob) and (CORS_REFLECT.search(blob) or CORS_WILDCARD.search(blob)):
@@ -138,6 +435,16 @@ class TransportSecurityExtractor(Extractor):
                                        "detail": "CORS appears to reflect the request Origin (echo-back / `origin:true`) "
                                        "rather than allow-listing exact origins. Safe only without credentials and with a "
                                        "strict allow-list — verify it can't be turned into a credentialed cross-origin read."})
+            if (any(not in_literal(blob, m.start()) for m in _TLS_DISABLE_ALWAYS.finditer(blob))
+                    or (_p.suffix.lower() == ".py" and _has_python_http_verify_false(blob))):
+                extra_findings.append({
+                    "severity": "HIGH",
+                    "confidence": "HIGH",
+                    "kind": "disabled-tls-verification",
+                    "attack_class": "tls-verification",
+                    "file": rel,
+                    "detail": "TLS certificate verification is explicitly disabled (CWE-295), allowing active "
+                              "man-in-the-middle interception of outbound connections and credentials."})
             # external script with no SRI, in code that emits HTML
             if (HTML_CONTENT.search(blob) or HTML_SURFACE.search(rel)):
                 for m in EXT_SCRIPT.finditer(blob):
@@ -170,11 +477,6 @@ class TransportSecurityExtractor(Extractor):
                     hsts_html = True
                 elif not API_SCOPED.search(rel):
                     hsts_api_only = False   # a non-API, non-HTML place (e.g. global edge middleware)
-            if SET_COOKIE.search(blob):
-                sets_cookie = True
-                ck_httponly = ck_httponly or bool(CK_HTTPONLY.search(blob))
-                ck_secure = ck_secure or bool(CK_SECURE.search(blob))
-                ck_samesite = ck_samesite or bool(CK_SAMESITE.search(blob))
             if not clickjack_guard and CLICKJACK_GUARD.search(blob):
                 clickjack_guard = True
             if not csrf_plumbing and CSRF_LIB.search(blob):
@@ -221,12 +523,19 @@ class TransportSecurityExtractor(Extractor):
                                        "clickjacking/XSS-defense headers (verify against the live response if the edge sets some)."})
 
         strict_csp = bool(csp_present and csp_self and csp_nonce and not csp_unsafe)
-        # A SERVED web app has HTTP routes OR a recognized web/frontend framework. Without either, a
-        # repo that merely emits an HTML string (a Python CLI / data tool writing a report) is NOT a
-        # browser-facing surface — flagging CSP/HSTS/clickjacking on it is noise (real-repo FP:
-        # a real CLI, a real repo). We accept a rare FN (a framework-less, route-less static
-        # site) to kill the dominant non-web FP; the edge/CDN owns those headers anyway.
-        served_web = has_routes or bool(frameworks) or serves_html
+        if django_observations:
+            strict_csp = strict_csp and all(row['strict_csp_shape'] for row in django_observations)
+            for row in django_observations:
+                if not row['strict_csp_shape']:
+                    extra_findings.append({'severity': 'LOW', 'kind': 'django-response-csp-unverified',
+                        'attack_class': 'missing-csp', 'file': row['file'], 'line': row['line'], 'view': row['view'],
+                        'control_scope': 'same returned Django render response; runtime middleware unverified',
+                        'detail': 'No supported strict literal CSP shape on this returned template response. '
+                                  'A sibling response cannot supply protection. Verify actual response headers, '
+                                  'middleware and nonce generation; source observations are not deployment proof.'})
+        # Only HTTP routes or browser/serving hints enable the baseline. General
+        # framework labels cannot turn a library's generated HTML into a website.
+        served_web = has_routes or serves_html
         html_surface = html_surface and served_web
         web_surface = served_web and (html_surface or has_routes)
         findings = list(extra_findings)
@@ -285,7 +594,7 @@ class TransportSecurityExtractor(Extractor):
         # Next.js-config check above is stricter/per-config; this catches Express/Flask/Django/etc.
         if html_surface and not clickjack_guard:
             findings.append({"severity": "LOW", "kind": "no-clickjacking-protection", "attack_class": "clickjacking",
-                             "detail": "No clickjacking defence found (no X-Frame-Options and no CSP `frame-ancestors`). "
+                             "detail": "No clickjacking defense found (no X-Frame-Options and no CSP `frame-ancestors`). "
                              "The app can be framed by any origin and used for UI-redress / clickjacking. Send "
                              "`X-Frame-Options: DENY` (or SAMEORIGIN) AND `frame-ancestors 'none'`/`'self'` in the CSP on "
                              "every HTML response at the edge. VERIFY against the live document response (a static scan "
@@ -302,38 +611,77 @@ class TransportSecurityExtractor(Extractor):
         # NextAuth/Auth.js default the session cookie to SameSite=Lax (a source grep can't see the
         # framework default), and Next.js Server Actions carry a built-in Origin==Host CSRF check — so
         # neither is the classic ambient-cookie CSRF this flags (real-repo FPs: a real Next.js app, a real repo).
-        nextauth_default = ("nextauth" in frameworks or str(auth.get("scheme", "")).startswith("nextauth"))
-        if (web_surface and has_routes and cookie_auth and not csrf_plumbing and not ck_samesite
+        sets_cookie = bool(cookie_sites)
+        ck_httponly = bool(cookie_sites) and all(row["httponly"] is True for row in cookie_sites)
+        ck_secure = bool(cookie_sites) and all(row["secure"] is True for row in cookie_sites)
+        ck_samesite = bool(cookie_sites) and all(row["samesite"] is True for row in cookie_sites)
+        routes = (facts.get("routes") or {}).get("endpoints", [])
+        nextauth_default = not cookie_sites and bool(routes) and all(
+            row.get("method", "").upper() in default_auth_handlers.get(row.get("code_path"), set())
+            and re.match(r"^/(?:api/)?auth(?:/|$)", row.get("path", "")) for row in routes)
+        # A library mention or another service's Server Action does not establish
+        # CSRF enforcement for an explicitly observed custom cookie.
+        if cookie_sites and not ck_samesite:
+            csrf_plumbing = False
+            server_actions = False
+        # CSRF needs a request that CAN change state (#225): a repository whose only mapped routes are
+        # raw listeners that serve read-only methods has nothing to forge. See `_may_change_state`.
+        write_routes = [row for row in routes if _may_change_state(row)]
+        if (web_surface and has_routes and write_routes and cookie_auth and not csrf_plumbing and not ck_samesite
                 and not nextauth_default and not server_actions):
+            shown = ", ".join(f"{row.get('method', '?')} {row.get('path', '?')} ({row.get('code_path', '?')})"
+                              for row in write_routes[:3])
+            evidence = auth.get("scheme_evidence") or {}
+            files = sorted({path for paths in evidence.values() for path in paths})[:5]
             findings.append({"severity": "LOW", "kind": "no-csrf-protection", "attack_class": "csrf",
+                             "write_routes": [f"{row.get('method', '?')} {row.get('path', '?')}" for row in write_routes[:10]],
+                             "auth_basis": auth.get("scheme_basis", ""),
                              "detail": "This looks like a cookie/session-authenticated app with HTTP routes, but no "
                              "anti-CSRF token library/middleware (csurf/csrf-csrf/@fastify/csrf/Django/Rails) and no "
                              "`SameSite` cookie attribute were found — state-changing routes may be forgeable "
                              "cross-site (CSRF). Add an anti-CSRF token to write routes AND set session cookies "
-                             "`SameSite=Lax`/`Strict`. VERIFY the auth model first: a Bearer-token-only API is exempt."})
+                             "`SameSite=Lax`/`Strict`. VERIFY the auth model first: a Bearer-token-only API is exempt. "
+                             f"Evidence: auth scheme '{auth.get('scheme', 'unknown')}'"
+                             + (f" from {', '.join(files)}" if files else "")
+                             + f"; route(s) that may change state: {shown}"
+                             + (f" (+{len(write_routes) - 3} more)" if len(write_routes) > 3 else "") + "."})
 
         # 0.6.2: report the cookie-hardening PASS (✓ builds trust + is a regression assertion), or flag the gap.
         passes, cookie_security = [], None
         if sets_cookie:
-            cookie_security = {"httponly": ck_httponly, "secure": ck_secure, "samesite": ck_samesite}
+            cookie_security = {key: (False if any(row[key] is False for row in cookie_sites) else
+                                    None if any(row[key] is None for row in cookie_sites) else True)
+                               for key in ("httponly", "secure", "samesite")}
             if ck_httponly and ck_secure and ck_samesite:
                 passes.append("cookies set HttpOnly + Secure + SameSite (checked ✓)")
             else:
-                miss = [n for n, ok in (("HttpOnly", ck_httponly), ("Secure", ck_secure),
-                                        ("SameSite", ck_samesite)) if not ok]
-                findings.append({"severity": "LOW", "kind": "cookie-flags", "attack_class": "insecure-cookie",
-                                 "detail": f"A cookie is set without {', '.join(miss)} — an auth/session cookie should be "
+                for row in cookie_sites:
+                    if row["verified"]:
+                        continue
+                    miss = [key for key in ("httponly", "secure", "samesite") if row[key] is not True]
+                    findings.append({"severity": "LOW", "kind": "cookie-flags", "attack_class": "insecure-cookie",
+                                 "file": row["file"], "line": row["line"], "service_id": row["service_id"],
+                                 "detail": f"Cookie {row['name']} has missing, false or unverified {', '.join(miss)} flags on this setter — an auth/session cookie should be "
                                            "HttpOnly (no JS read), Secure (HTTPS-only), and SameSite=Lax/Strict (CSRF). "
                                            "Verify against the live Set-Cookie."})
 
         return {
+            **({'error': 'Django response analysis incomplete; see django_responses.errors'} if django_errors else {}),
+            'django_responses': {'observations': django_observations[:django_responses.MAX_OBSERVATIONS],
+                'errors': django_errors[:50], 'limits': {'source_bytes_per_file': django_responses.MAX_SOURCE_BYTES,
+                    'nodes_per_file': django_responses.MAX_NODES, 'source_bytes_total': django_responses.MAX_TOTAL_BYTES,
+                    'observations': django_responses.MAX_OBSERVATIONS},
+                'note': 'Literal local source only; template loaders, middleware and deployment remain unverified'},
             "web_surface": web_surface, "html_surface": html_surface,
+            "browser_renderers": sorted(renderers),
+            "surface_note": "Static browser/HTTP hints, not proof of deployment. React or JSX alone does not establish a browser renderer.",
             "csp_present": csp_present, "strict_csp": strict_csp, "csp_has_unsafe": csp_unsafe,
             "hsts_present": hsts_present, "hsts_includes_subdomains": hsts_sub, "hsts_preload": hsts_preload,
             "hsts_files": sorted(set(hsts_files))[:20],
             "clickjacking_protected": clickjack_guard, "csrf_plumbing_present": csrf_plumbing,
             "inline_event_handlers": sorted(set(inline_handlers)),
             "cookie_security": cookie_security,
+            "cookie_occurrences": cookie_sites,
             "passes": passes,
             "findings": findings,
             "note": ("CSP/HSTS baseline audit — these are the enabling controls for the client trust boundary. "
