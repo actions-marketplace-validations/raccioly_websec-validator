@@ -1,6 +1,6 @@
 # Default bundles optional scanners; --target core selects only the stdlib engine.
 # Pins bind reviewed base/archive bytes, not apt or all transitive dependencies.
-FROM python:3.14-slim@sha256:51dafde81dbdb6ebde285137a295cf18a47ca95234fe388a343719cb97305b3d AS core
+FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS core
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
